@@ -75,11 +75,18 @@ class FakeResponses:
         self.requests: list[dict] = []
         self.paths: list[str] = []
         self.headers: list[dict] = []
+        self.models: list[str] | None = None      # GET /models lists these when set (an API key's model list)
         srv = self
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
+
+            def do_GET(self):
+                if self.path == "/models" and srv.models is not None:
+                    send_json(self, 200, {"data": [{"id": m} for m in srv.models]})
+                else:
+                    send_json(self, 404, {"error": "not found"})
 
             def do_POST(self):
                 n = int(self.headers.get("Content-Length") or 0)

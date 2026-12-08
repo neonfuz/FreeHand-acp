@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import __version__, acp_mcp, control, mcp, session
+from freehand import __version__, acp_mcp, control, mcp, session, ui
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
@@ -96,6 +96,7 @@ class Conversation:
         self.tool: str | None = None
         self.output = ""
         self.finished: threading.Thread | None = None
+        self.switched = False
         ctl.listeners.append(self.event)
 
     def update(self, **update: Any) -> None:
@@ -168,6 +169,9 @@ class Conversation:
                     if self.tool:
                         self.tool_update(self.output, "failed")
                         self.tool = None
+                    if self.switched:
+                        self.switched = False
+                        self.update(sessionUpdate="config_option_update", configOptions=self.options())
                     reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
                     if self.not_sent:
@@ -199,6 +203,58 @@ class Conversation:
             self.broker.cancel()
         finally:
             self.cancel_done.set()
+
+    def models(self) -> tuple[str, list[str]]:
+        """The model the next turn uses and the models it can switch to: the same list as the /model picker."""
+        current = str(self.ctl.pending.get("model") or self.ctl.agent.cfg.get("model") or "")
+        try:
+            listed = [m for m in ui.offered_models(self.ctl.agent.cfg) if isinstance(m, str) and m]
+        except Exception:  # noqa: BLE001  (no key or no network: the session's own model can still be chosen)
+            listed = []
+        return current, (listed if current in listed else [current, *listed])
+
+    def efforts(self, model: str) -> tuple[Any, list[str]]:
+        offered = session.model_efforts(self.ctl.agent.cfg, model)
+        effort = self.ctl.pending.get("reasoning_effort") or self.ctl.agent.cfg.get("reasoning_effort")
+        return session.fit_effort(effort, offered), offered
+
+    def options(self, listed: tuple[str, list[str]] | None = None) -> list[dict[str, Any]]:
+        current, models = listed or self.models()
+        options = [{"id": "model", "name": "Model", "category": "model", "type": "select",
+                    "description": "Used from the next turn of this session, and for new sessions.",
+                    "currentValue": current, "options": [{"value": m, "name": m} for m in models]}]
+        effort, offered = self.efforts(current)
+        if offered:
+            options.append({"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
+                            "type": "select", "currentValue": effort,
+                            "options": [{"value": e, "name": ui.effort_label(e, offered)} for e in offered]})
+        return options
+
+    def legacy_models(self, listed: tuple[str, list[str]] | None = None) -> dict[str, Any]:
+        current, models = listed or self.models()
+        return {"currentModelId": current, "availableModels": [{"modelId": m, "name": m} for m in models]}
+
+    def choose(self, key: str, value: Any) -> tuple[str, list[str]]:
+        """Switch the model or effort. During a turn the controller keeps it for when the turn is over, as in the
+        other interfaces: a turn does not change model halfway, and the turn's end reports what was applied."""
+        listed = self.models()
+        if not isinstance(value, str) or not value:
+            raise RpcError(-32602, "value must be a nonempty string.")
+        if key == "model" and value not in listed[1]:
+            raise RpcError(-32602, "Unknown model for this session.")
+        if key == "reasoning_effort" and value not in self.efforts(listed[0])[1]:
+            raise RpcError(-32602, "Unsupported reasoning effort for the selected model.")
+        # Not under self.lock: the controller emits events to self.event while it holds its own lock.
+        with self.lock:
+            self.switched = self.switched or self.active
+        try:
+            self.ctl.configure(key, value)
+        except control.ControlError as exc:
+            raise RpcError(-32000, str(exc)) from None
+        if self.ctl.pending:
+            with self.lock:
+                self.switched = True
+        return str(self.ctl.pending.get("model") or self.ctl.agent.cfg.get("model") or ""), listed[1]
 
     def replay(self) -> None:
         for event in control.history(self.ctl.dir):
@@ -299,7 +355,7 @@ class Server:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load"):
             return self.open(params, load=method == "session/load")
-        if method not in ("session/prompt", "session/cancel"):
+        if method not in ("session/prompt", "session/cancel", "session/set_config_option", "session/set_model"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
         conv = self.sessions.get(sid)
@@ -307,6 +363,15 @@ class Server:
             raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
         if method == "session/cancel":
             conv.cancel()
+        elif method == "session/set_config_option":
+            key = string(params, "configId")
+            if key not in ("model", "reasoning_effort") or params.get("type", "select") == "boolean":
+                raise RpcError(-32602, "Unknown or unsupported configId.")
+            return {"configOptions": conv.options(conv.choose(key, params.get("value")))}
+        elif method == "session/set_model":
+            # The unstable models API, removed from the schema in favour of config options; older clients use it.
+            listed = conv.choose("model", string(params, "modelId"))
+            conv.update(sessionUpdate="config_option_update", configOptions=conv.options(listed))
         else:
             conv.prompt(rid, params.get("prompt"), self.finish)
         return {}
@@ -361,7 +426,9 @@ class Server:
                 ctl.suggestions.cancel()
             broker.close()
             raise
-        return {} if load else {"sessionId": directory.name}
+        listed = conv.models()
+        setup = {"configOptions": conv.options(listed), "models": conv.legacy_models(listed)}
+        return setup if load else {"sessionId": directory.name, **setup}
 
     def close(self) -> None:
         for conv in self.sessions.values():

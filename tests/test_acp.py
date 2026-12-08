@@ -274,7 +274,7 @@ def test_load_replays_a_history_longer_than_the_output_queue(peers, tmp_path):
             f.write(json.dumps({"kind": "assistant", "text": f"answer {n}"}) + "\n")
     resumed = peers()
     resumed.initialize()
-    assert resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []}) == {}
+    assert "configOptions" in resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
     asked = [u["content"]["text"] for u in updates(resumed, "user_message_chunk")]
     answered = [u["content"]["text"] for u in updates(resumed, "agent_message_chunk")]
     assert asked == [f"question {n}" for n in range(turns)]
@@ -525,3 +525,108 @@ def test_retry_notice_separates_repeated_partial_text_without_echoing_errors(tmp
     text = "".join(m["params"]["update"]["content"]["text"] for m in messages)
     assert "retry" in text.lower() and "private-provider-credential" not in text
     assert text.startswith("partial") and text.endswith("replacement")
+
+
+def options(result):
+    return {o["id"]: o for o in result["configOptions"]}
+
+
+def saved_model(sid):
+    return json.loads((session.sessions_dir() / sid / "config.json").read_text())["model"]
+
+
+def test_model_selection_lists_switches_persists_and_rejects_unknown_ids(peers, tmp_path):
+    srv = FakeResponses([[say("first")], [say("second")], [say("after load")]])
+    srv.models = ["offline", "offline-large"]
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        made = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        sid = made["sessionId"]
+        model = options(made)["model"]
+        assert model["category"] == "model" and model["type"] == "select" and model["currentValue"] == "offline"
+        assert model["options"] == [{"value": "offline", "name": "offline"},
+                                    {"value": "offline-large", "name": "offline-large"}]
+        assert options(made)["reasoning_effort"]["category"] == "thought_level"
+        assert made["models"] == {"currentModelId": "offline", "availableModels": [
+            {"modelId": "offline", "name": "offline"}, {"modelId": "offline-large", "name": "offline-large"}]}
+
+        set_option = {"sessionId": sid, "configId": "model", "value": "offline-large"}
+        changed = peer.request("session/set_config_option", set_option)
+        assert options(changed)["model"]["currentValue"] == "offline-large"
+        assert saved_model(sid) == "offline-large"
+        changed = peer.request("session/set_config_option", {"sessionId": sid, "configId": "reasoning_effort",
+                                                             "value": "low"})
+        assert options(changed)["reasoning_effort"]["currentValue"] == "low"
+        assert peer.response(peer.prompt(sid, "hi"))["result"] == {"stopReason": "end_turn"}
+        assert srv.requests[-1]["model"] == "offline-large"
+        assert srv.requests[-1]["reasoning"]["effort"] == "low"
+
+        assert peer.request("session/set_model", {"sessionId": sid, "modelId": "offline"}) == {}
+        assert options(updates(peer, "config_option_update")[-1])["model"]["currentValue"] == "offline"
+        for method, params in (
+                ("session/set_model", {"sessionId": sid, "modelId": "no-such-model"}),
+                ("session/set_model", {"sessionId": sid}),
+                ("session/set_config_option", {**set_option, "value": "no-such-model"}),
+                ("session/set_config_option", {**set_option, "value": True, "type": "boolean"}),
+                ("session/set_config_option", {**set_option, "configId": "mode"}),
+                ("session/set_config_option", {**set_option, "configId": "reasoning_effort", "value": "huge"}),
+                ("session/set_model", {"sessionId": "unknown", "modelId": "offline"})):
+            assert peer.response(peer.send(method, params))["error"]["code"] == -32602, (method, params)
+        assert saved_model(sid) == "offline"
+        assert peer.response(peer.prompt(sid, "again"))["result"] == {"stopReason": "end_turn"}
+        assert srv.requests[-1]["model"] == "offline"
+        peer.request("session/set_model", {"sessionId": sid, "modelId": "offline-large"})
+        peer.close()
+
+        resumed = peers()
+        resumed.initialize()
+        loaded = resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert options(loaded)["model"]["currentValue"] == "offline-large"
+        assert options(loaded)["reasoning_effort"]["currentValue"] == "low"
+        assert loaded["models"]["currentModelId"] == "offline-large"
+        assert resumed.response(resumed.prompt(sid, "resume"))["result"] == {"stopReason": "end_turn"}
+        assert srv.requests[-1]["model"] == "offline-large"
+    finally:
+        srv.close()
+
+
+def test_model_switch_during_a_prompt_applies_to_the_next_turn(peers, tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="sleep 1; printf slept")], [say("done")], [say("next")]])
+    srv.models = ["offline", "offline-large"]
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        running = peer.prompt(sid, "run")
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+        changed = peer.request("session/set_config_option", {"sessionId": sid, "configId": "model",
+                                                             "value": "offline-large"})
+        assert options(changed)["model"]["currentValue"] == "offline-large"
+        assert saved_model(sid) == "offline"          # not halfway through the turn
+        assert peer.response(running)["result"] == {"stopReason": "end_turn"}
+        assert [r["model"] for r in srv.requests] == ["offline", "offline"]
+        assert options(updates(peer, "config_option_update")[-1])["model"]["currentValue"] == "offline-large"
+        assert saved_model(sid) == "offline-large"
+        assert peer.response(peer.prompt(sid, "next"))["result"] == {"stopReason": "end_turn"}
+        assert srv.requests[-1]["model"] == "offline-large"
+    finally:
+        srv.close()
+
+
+def test_model_list_falls_back_to_the_session_model_when_the_service_lists_none(peers, tmp_path):
+    srv = FakeResponses([])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        made = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        assert options(made)["model"]["options"] == [{"value": "offline", "name": "offline"}]
+        assert made["models"]["availableModels"] == [{"modelId": "offline", "name": "offline"}]
+        reply = peer.response(peer.send("session/set_model", {"sessionId": made["sessionId"], "modelId": "other"}))
+        assert reply["error"]["code"] == -32602
+        assert peer.request("session/set_model", {"sessionId": made["sessionId"], "modelId": "offline"}) == {}
+    finally:
+        srv.close()

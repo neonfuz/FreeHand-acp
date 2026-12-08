@@ -23,10 +23,10 @@ Set defaults through Freehand's normal configuration, or put per-process overrid
 freehand --provider openai-chat --api-base http://localhost:8000/v1 --model local-model acp
 ```
 
-Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. ACP model/mode
-selectors are not exposed in this version. Clients launched outside a terminal may have a different `PATH` and
-environment; use an absolute executable path and arrange for any required API-key environment variable to be
-inherited. Do not put keys in command-line arguments.
+Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. A client can
+switch a session's model and reasoning effort; see **Model selection** below. Clients launched outside a terminal
+may have a different `PATH` and environment; use an absolute executable path and arrange for any required API-key
+environment variable to be inherited. Do not put keys in command-line arguments.
 
 ### Zed
 
@@ -89,6 +89,7 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
 - `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current
   MCP servers. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
+- `session/set_config_option` and the older `session/set_model`: switch the model or reasoning effort (below).
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
@@ -102,6 +103,40 @@ the connection cancels active turns and releases its MCP resources; saved histor
 There is no session-list/fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
 permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client must retain the
 returned ID to load a session; `freehand sessions --all` also lists the locally saved IDs.
+
+## Model selection
+
+`session/new` and `session/load` return the session's model selector in two forms: `configOptions` (current ACP)
+and `models` (the unstable models API that ACP has since removed, kept for older clients). The model list is the one
+`/model` offers: the connection's saved list, otherwise the provider's model list. The session's current model is
+always included, so if the provider lists no models, that model is the only choice.
+
+```json
+{"sessionId": "…",
+ "configOptions": [
+   {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gpt-a",
+    "description": "Used from the next turn of this session, and for new sessions.",
+    "options": [{"value": "gpt-a", "name": "gpt-a"}, {"value": "gpt-b", "name": "gpt-b"}]},
+   {"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level", "type": "select",
+    "currentValue": "high", "options": [{"value": "low", "name": "low"}, {"value": "high", "name": "high"}]}],
+ "models": {"currentModelId": "gpt-a",
+            "availableModels": [{"modelId": "gpt-a", "name": "gpt-a"}, {"modelId": "gpt-b", "name": "gpt-b"}]}}
+```
+
+The `reasoning_effort` option is present only when the selected model's effort can be set, and lists the levels that
+model accepts.
+
+- `session/set_config_option` `{sessionId, configId: "model" | "reasoning_effort", value}` returns the complete
+  `{"configOptions": [...]}`. Switching the model can change the effort option.
+- `session/set_model` `{sessionId, modelId}` returns `{}` and sends a `config_option_update` with the new options.
+- Unknown option IDs, models the list does not offer, efforts the model does not take, and boolean values are
+  rejected with `-32602`.
+
+A switch behaves as `/model` and `/effort` do in the terminal. It is saved in the session's `config.json`, so later
+turns and `session/load` use it, and it also becomes the default for new sessions on the same connection. A switch
+that arrives during a prompt is accepted and reported as the current value, but it takes effect when that turn ends,
+because a turn does not change models halfway. Before that prompt's result, a `config_option_update` notification
+reports the options that were actually applied.
 
 ## Session MCP
 

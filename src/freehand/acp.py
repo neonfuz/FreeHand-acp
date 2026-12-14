@@ -537,6 +537,7 @@ class Conversation:
         self.finished: threading.Thread | None = None
         self.switched = False
         self._compaction_noted = False
+        self._compacting = False
         ctl.listeners.append(self.event)
 
     def update(self, **update: Any) -> None:
@@ -961,23 +962,25 @@ class Conversation:
         return self._cmd_help()
 
     def _compact(self, rid: Any, finish: Callable[[Any, dict], None]) -> None:
-        with self.lock:
-            if self.active:
-                raise RpcError(-32000, "A prompt is already running in this session.")
-            if self.ctl.locked_elsewhere():
-                raise RpcError(-32000, "Session is running in another Freehand process.")
-            if session.credentials_problem(self.ctl.agent.cfg):
-                raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
-            with self.ctl.lock:
+        with self.ctl.lock:
+            with self.lock:
+                if self.active:
+                    raise RpcError(-32000, "A prompt is already running in this session.")
+                if self.ctl.locked_elsewhere():
+                    raise RpcError(-32000, "Session is running in another Freehand process.")
+                if session.credentials_problem(self.ctl.agent.cfg):
+                    raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
                 if self.ctl.busy:
                     raise RpcError(-32000, "A prompt is already running in this session.")
                 self.ctl.invalidate_suggestion()
                 self.ctl.agent.reset_cancel()
                 self.ctl.stopping = False
                 self.ctl.busy = True
-            start_usage = self._meta_usage()
-            self._compaction_noted = False
-            self.active, self.cancelled, self.status, self.summary, self.not_sent = True, False, "replied", "", False
+                start_usage = self._meta_usage()
+                self._compaction_noted = False
+                self._compacting = True
+                self.active, self.cancelled, self.status, self.summary, self.not_sent = (
+                    True, False, "replied", "", False)
 
         def work() -> None:
             busy_elsewhere = False
@@ -1026,6 +1029,7 @@ class Conversation:
                             self.text("agent_message_chunk",
                                       "Nothing to compact yet: the conversation is too short to summarize.")
                         reply = {"result": {"stopReason": "end_turn", **extra}}
+                    self._compacting = False
                     self.active = False
                     finish(rid, reply)
                     return
@@ -1048,6 +1052,26 @@ class Conversation:
                 return
             if kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
+            elif kind == "user" and (event.get("queued") or event.get("queue_id")):
+                self.text("user_message_chunk", str(event.get("text") or ""))
+                pictures = event.get("pictures")
+                if pictures:
+                    for name in pictures:
+                        try:
+                            data, mime = self.ctl.image_file(str(self.ctl.dir / "images" / name))
+                        except Exception:  # noqa: BLE001
+                            continue
+                        self.update(sessionUpdate="user_message_chunk",
+                                    content={"type": "image", "mimeType": mime,
+                                             "data": base64.b64encode(data).decode()})
+                else:
+                    for url in event.get("pics") or []:
+                        if isinstance(url, str) and url.startswith("data:") and ";base64," in url:
+                            header, b64 = url.split(";base64,", 1)
+                            mime = header[len("data:"):]
+                            if mime.startswith("image/") and b64:
+                                self.update(sessionUpdate="user_message_chunk",
+                                            content={"type": "image", "mimeType": mime, "data": b64})
             elif kind in ("retry", "transport_fallback"):
                 # ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
                 self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
@@ -1081,6 +1105,60 @@ class Conversation:
                 if self.status not in ("replied", "interrupted", "error"):
                     self.text("agent_message_chunk", self.summary)
 
+    def _expand_prompt(self, text: str, parsed: tuple[str, str] | None) -> str:
+        if parsed:
+            cmd, arg = parsed
+            candidate = f"/{cmd} {arg}" if arg else f"/{cmd}"
+            expanded = usercommands.expand(self.ctl.cwd, candidate, project=self.trusted(),
+                                           taken=LOCAL_COMMAND_NAMES)
+            if expanded is not None:
+                return expanded
+        return text
+
+    def _watch_turn(self, rid: Any, start_usage: dict[str, int], finish: Callable[[Any, dict], None],
+                    *, outcome: str | None = None) -> None:
+        def wait() -> None:
+            self.ctl.worker.join()
+            while True:
+                self.cancel_done.wait()
+                with self.lock:
+                    if not self.cancel_done.is_set():
+                        continue
+                    if self.tool:
+                        fail_status = "cancelled" if self.cancelled else "failed"
+                        self.tool_update(self.output, "failed",
+                                         raw_output={"output": self.output, "ok": False, "status": fail_status})
+                        self.tool = None
+                    if self.switched:
+                        self.switched = False
+                        self.update(sessionUpdate="config_option_update", configOptions=self.options())
+                    reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
+                               "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
+                    usage = self._turn_usage(start_usage)
+                    extra = {"usage": usage} if usage else {}
+                    prefix = {"outcome": outcome} if outcome is not None else {}
+                    if self.not_sent:
+                        # -32000 as for the busy check in prompt(): nothing was recorded, so the client may resend
+                        reply = {"error": {"code": -32000, "message": "Session is running in another Freehand "
+                                                                      "process; the prompt was not sent."}}
+                    elif self.cancelled or self.status == "interrupted":
+                        reply = {"result": {**prefix, "stopReason": "cancelled", **extra}}
+                    elif self.status in reasons:
+                        reply = {"result": {**prefix, "stopReason": reasons[self.status], **extra}}
+                    elif self.status == "stopped_usage_limit":
+                        reply = {"error": {"code": -32603, "message": self.summary or "Usage limit reached."}}
+                    elif self.status == "stopped_max_cost":
+                        reply = {"error": {"code": -32603, "message": self.summary or "Session cost limit reached."}}
+                    else:
+                        code, message = classify_error(self.summary)
+                        reply = {"error": {"code": code, "message": message}}
+                    self.active = False
+                    finish(rid, reply)
+                    return
+
+        self.finished = threading.Thread(target=wait, name="freehand-acp-prompt", daemon=True)
+        self.finished.start()
+
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
         text, images = content(blocks)
         parsed = parse_command(text)
@@ -1113,58 +1191,98 @@ class Conversation:
             start_usage = self._meta_usage()
             self.active, self.cancelled, self.status, self.summary, self.not_sent = True, False, "error", "", False
         try:
-            if parsed:
-                cmd, arg = parsed
-                candidate = f"/{cmd} {arg}" if arg else f"/{cmd}"
-                expanded = usercommands.expand(self.ctl.cwd, candidate, project=self.trusted(),
-                                               taken=LOCAL_COMMAND_NAMES)
-                if expanded is not None:
-                    text = expanded
+            text = self._expand_prompt(text, parsed)
             self.ctl.send(text, images)
         except Exception:
-            self.active = False
+            with self.lock:
+                self.active = False
             raise
+        self._watch_turn(rid, start_usage, finish)
 
-        def wait() -> None:
-            self.ctl.worker.join()
-            while True:
-                self.cancel_done.wait()
-                with self.lock:
-                    if not self.cancel_done.is_set():
-                        continue
-                    if self.tool:
-                        fail_status = "cancelled" if self.cancelled else "failed"
-                        self.tool_update(self.output, "failed",
-                                         raw_output={"output": self.output, "ok": False, "status": fail_status})
-                        self.tool = None
-                    if self.switched:
-                        self.switched = False
-                        self.update(sessionUpdate="config_option_update", configOptions=self.options())
-                    reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
-                               "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
-                    usage = self._turn_usage(start_usage)
-                    extra = {"usage": usage} if usage else {}
-                    if self.not_sent:
-                        # -32000 as for the busy check in prompt(): nothing was recorded, so the client may resend
-                        reply = {"error": {"code": -32000, "message": "Session is running in another Freehand "
-                                                                      "process; the prompt was not sent."}}
-                    elif self.cancelled or self.status == "interrupted":
-                        reply = {"result": {"stopReason": "cancelled", **extra}}
-                    elif self.status in reasons:
-                        reply = {"result": {"stopReason": reasons[self.status], **extra}}
-                    elif self.status == "stopped_usage_limit":
-                        reply = {"error": {"code": -32603, "message": self.summary or "Usage limit reached."}}
-                    elif self.status == "stopped_max_cost":
-                        reply = {"error": {"code": -32603, "message": self.summary or "Session cost limit reached."}}
-                    else:
-                        code, message = classify_error(self.summary)
-                        reply = {"error": {"code": code, "message": message}}
-                    self.active = False
-                    finish(rid, reply)
-                    return
+    def steering(self, rid: Any, params: dict[str, Any],
+                 finish: Callable[[Any, dict], None]) -> dict[str, Any] | None:
+        text, images = content(params.get("prompt"))
+        meta = params.get("_meta")
+        if meta is not None and not isinstance(meta, dict):
+            raise RpcError(-32602, "_meta must be an object.")
+        raw_steering = meta.get("steering") if isinstance(meta, dict) else None
+        if raw_steering is not None and not isinstance(raw_steering, dict):
+            raise RpcError(-32602, "_meta.steering must be an object.")
+        cfg = raw_steering or {}
+        mode = cfg.get("mode", "steer")
+        if not isinstance(mode, str) or mode not in ("steer", "queue"):
+            raise RpcError(-32602, "_meta.steering.mode must be 'steer' or 'queue'.")
+        idle_behavior = cfg.get("idleBehavior", "promptRequired")
+        if not isinstance(idle_behavior, str) or idle_behavior not in ("promptRequired", "startNewTurn"):
+            raise RpcError(-32602, "_meta.steering.idleBehavior must be 'promptRequired' or 'startNewTurn'.")
+        parsed = parse_command(text)
+        if parsed and parsed[0] in LOCAL_COMMAND_NAMES:
+            raise RpcError(-32602, f"/{parsed[0]} is a local command and must be sent via session/prompt when idle.")
+        sent_text = self._expand_prompt(text, parsed)
 
-        self.finished = threading.Thread(target=wait, name="freehand-acp-prompt", daemon=True)
-        self.finished.start()
+        action = ""
+        start_usage: dict[str, int] = {}
+        with self.ctl.lock:
+            with self.lock:
+                if self.active:
+                    if self._compacting:
+                        raise RpcError(-32000, "Cannot steer or queue while context compaction is running.")
+                    if self.cancelled or self.ctl.stopping:
+                        raise RpcError(-32000, "Cannot steer or queue while the active turn is cancelling.")
+                    if not self.ctl.busy:
+                        raise RpcError(-32000, "The active turn is not accepting mid-turn steering; retry once idle.")
+                    action = "queue_running"
+                elif self.ctl.busy:
+                    raise RpcError(-32000, "A prompt is already running in this session.")
+                elif idle_behavior == "promptRequired":
+                    return {"outcome": "promptRequired"}
+                else:
+                    if session.credentials_problem(self.ctl.agent.cfg):
+                        raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
+                    if hasattr(self.ctl.agent, "sync"):
+                        self.ctl.agent.sync()
+                    start_usage = self._meta_usage()
+                    self.active, self.cancelled, self.status, self.summary, self.not_sent = (
+                        True, False, "error", "", False)
+                    action = "start_new"
+            if action == "queue_running":
+                # Hold ctl.lock (without conv.lock) across send() so work() cannot consume waiting before we read ID.
+                self.ctl.send(sent_text, images, mode=mode)
+                queue_id = self.ctl.waiting[-1]["id"] if self.ctl.waiting else None
+                outcome = "injected" if mode == "steer" else "queued"
+                return {"outcome": outcome, "mode": mode, "queueId": queue_id}
+
+        try:
+            self.ctl.send(sent_text, images)
+        except Exception:
+            with self.lock:
+                self.active = False
+            raise
+        self._watch_turn(rid, start_usage, finish, outcome="startedNewTurn")
+        return None
+
+    def unqueue(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_qid = params.get("queueId")
+        raw_text = params.get("text")
+        if raw_qid is not None and (not isinstance(raw_qid, str) or not raw_qid or "\x00" in raw_qid):
+            raise RpcError(-32602, "queueId must be a nonempty string.")
+        if raw_text is not None and (not isinstance(raw_text, str) or not raw_text.strip() or "\x00" in raw_text):
+            raise RpcError(-32602, "text must be a nonempty string.")
+        if raw_qid is None and raw_text is None:
+            raise RpcError(-32602, "queueId or text is required.")
+        qid = raw_qid or ""
+        text = raw_text.strip() if raw_text is not None else ""
+        with self.ctl.lock:
+            try:
+                self.ctl.unqueue(text, queue_id=qid)
+            except control.ControlError as exc:
+                raise RpcError(-32000, str(exc) or "Queued message not found or already delivered.") from None
+            if not qid and self.ctl.buffer and self.ctl.buffer[-1].get("type") == "unqueued":
+                qid = str(self.ctl.buffer[-1].get("queue_id") or "")
+        result: dict[str, Any] = {"removed": True}
+        if qid:
+            result["queueId"] = qid
+        return result
 
     def cancel(self) -> None:
         with self.lock:
@@ -1418,7 +1536,7 @@ class Server:
             if not isinstance(params, dict):
                 raise RpcError(-32602, "params must be an object.")
             result = self.dispatch(method, params, rid)
-            if method == "session/prompt":
+            if result is None:
                 return
             reply = {"result": result}
         except RpcError as exc:
@@ -1443,7 +1561,7 @@ class Server:
                     if method in ("session/load", "session/resume", "session/fork"):
                         conv.emit_session_info()
 
-    def dispatch(self, method: str, params: dict[str, Any], rid: Any) -> dict[str, Any]:
+    def dispatch(self, method: str, params: dict[str, Any], rid: Any) -> dict[str, Any] | None:
         if method == "initialize":
             if self.initialized:
                 raise RpcError(-32600, "Already initialized.")
@@ -1452,18 +1570,22 @@ class Server:
             if not isinstance(params.get("clientCapabilities", {}), dict):
                 raise RpcError(-32602, "clientCapabilities must be an object.")
             self.initialized = True
+            steering = {"supported": True, "modes": ["steer", "queue"], "unqueue": True}
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
                                           "mcpCapabilities": {"http": True, "sse": False},
-                                          "sessionCapabilities": {"fork": {}, "resume": {}, "close": {}}},
-                    "authMethods": []}
+                                          "sessionCapabilities": {"fork": {}, "resume": {}, "close": {}},
+                                          "_meta": {"steering": dict(steering)}},
+                    "authMethods": [],
+                    "_meta": {"steering": dict(steering)}}
         if not self.initialized:
             raise RpcError(-32600, "Initialize the connection first.")
         if method in ("session/new", "session/load", "session/resume", "session/fork"):
             return self.open(params, mode=method.split("/", 1)[1])
         if method not in ("session/prompt", "session/cancel", "session/close",
-                          "session/set_config_option", "session/set_model"):
+                          "session/set_config_option", "session/set_model",
+                          "_session/steering", "_session/unqueue"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
         conv = self.sessions.get(sid)
@@ -1484,8 +1606,13 @@ class Server:
             # The unstable models API, removed from the schema in favour of config options; older clients use it.
             listed = conv.choose("model", string(params, "modelId"))
             conv.update(sessionUpdate="config_option_update", configOptions=conv.options(listed))
+        elif method == "_session/steering":
+            return conv.steering(rid, params, self.finish)
+        elif method == "_session/unqueue":
+            return conv.unqueue(params)
         else:
             conv.prompt(rid, params.get("prompt"), self.finish)
+            return None
         return {}
 
     def open(self, params: dict[str, Any], *, mode: str) -> dict[str, Any]:

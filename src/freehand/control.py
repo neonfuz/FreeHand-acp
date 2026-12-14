@@ -492,6 +492,7 @@ class Controller:
             queued, waiting = list(self.queued), list(self.waiting)
             effort = self._chat_effort or cfg.get("reasoning_effort")
             resuming = bool(self.doing and self.doing["kind"] == "retrying")
+        eff = self.effective_cfg()
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
                 "project": session.project_path(info), "stopping": self.stopping,
                 "retry": self.retry, "transport_notice": self.transport_notice,
@@ -501,7 +502,7 @@ class Controller:
                 "image_max_bytes": attachments.budget(cfg),
                 "model": cfg.get("model"), "reasoning_effort": effort,
                 "turn_effort": cfg.get("reasoning_effort"),     # a queued message's own level while it runs
-                "efforts": session.model_efforts(cfg, self.pending.get("model") or cfg.get("model")),
+                "efforts": session.model_efforts(eff, eff.get("model")),
                 "compaction": cfg.get("compaction"), "progress_updates": cfg.get("progress_updates") is True,
                 "request_user_input": cfg.get("request_user_input", True) is True,
                 "next_question": cfg.get("next_question") is True, "suggestion_turn": self.suggestion_turn,
@@ -1076,14 +1077,51 @@ class Controller:
             self.emit({"type": "returned", "texts": [text for text, _ in unsent],
                        "images": [im for _, images in unsent for im in images]})
 
+    def effective_cfg(self) -> dict[str, Any]:
+        """The session config as it will be once pending mid-turn changes take effect."""
+        cfg = dict(self.agent.cfg)
+        with self.lock:
+            pending = dict(self.pending)
+        target = pending.get("connection") or pending.get("connection_switch")
+        if target:
+            from freehand import connections
+            from freehand.workbench import WorkbenchError
+            try:
+                data = connections.materialize(session.read_settings())
+                cid = target
+                if cid in data["connections"]:
+                    for key in (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id"):
+                        cfg.pop(key, None)
+                    cfg.update(connections.resolve_session_config(cid, data["connections"][cid]))
+            except (session.SettingsError, WorkbenchError):
+                pass
+        if "model" in pending:
+            model = pending["model"]
+            gw = cfg.get("gateway")
+            if gw:
+                cfg.update(session.gateway_route(model, gw))
+            cfg["model"] = model
+            cfg.update(session.model_changes(cfg, model))
+        if "reasoning_effort" in pending:
+            cfg["reasoning_effort"] = pending["reasoning_effort"]
+        if "compaction" in pending:
+            cfg["compaction"] = pending["compaction"]
+        return cfg
+
     def apply_pending(self) -> str | None:
-        """The model or effort chosen while the turn ran, set now that it is over (what could not be, said)."""
+        """Settings chosen while the turn ran, set now that it is over (what could not be, said)."""
         session.apply_conversation_settings(self.agent)
         pending, self.pending = self.pending, {}
-        connection = pending.pop("connection", None)
-        for key, value in sorted(pending.items(), key=lambda kv: kv[0] != "model"):    # the effort is the model's
+        connection = pending.pop("connection", None)         # the saved connection of a pending model
+        if "connection_switch" in pending:                   # a whole-connection switch (ACP) goes first
+            pending["connection"] = pending.pop("connection_switch")
+        order = {"connection": 0, "model": 1, "reasoning_effort": 2}
+        for key, value in sorted(pending.items(), key=lambda kv: (order.get(kv[0], 3), kv[0])):
             if key == "reasoning_effort":
-                value = session.fit_effort(value, session.model_efforts(self.agent.cfg))
+                offered = session.model_efforts(self.agent.cfg)
+                if not offered:
+                    continue
+                value = session.fit_effort(value, offered)
             try:
                 self.configure(key, value, connection if key == "model" else None, between_turns=True)
             except ControlError as exc:
@@ -1610,34 +1648,58 @@ class Controller:
 
     def configure(self, key: str, value: Any, connection: Any = None, *, between_turns: bool = False,
                   remember: bool = True) -> None:
-        """The model or the reasoning effort of this session (and, like /model, of new ones). Chosen while the model
-        works, it is set when the turn is over: a turn does not change model halfway. A model of another saved
-        *connection* moves this conversation there; the default for new conversations stays what it was."""
+        """Session settings (connection, model, reasoning effort, compaction, etc.). Chosen while the model works,
+        they take effect when the turn is over: a turn does not change connection or model halfway. A model of
+        another saved *connection* moves this conversation there; the default for new conversations stays what it
+        was. With *remember* false (a queued message's own model or effort), new conversations keep their default."""
         if key != "model" or connection == (self.agent.cfg.get("connection_id") or "current"):
             connection = None
-        if key == "reasoning_effort":
-            model = self.pending.get("model") or self.agent.cfg.get("model")
-            offered = session.model_efforts(self.agent.cfg, model)
+        resolved_conn: dict[str, Any] | None = None
+        if key == "connection":
+            if not isinstance(value, str) or not value:
+                raise ControlError("Choose a saved connection.")
+            from freehand import connections
+            from freehand.workbench import WorkbenchError
+            try:
+                data = connections.materialize(session.read_settings())
+                if value not in data["connections"]:
+                    raise ControlError("Connection not found.")
+                resolved_conn = connections.resolve_session_config(value, data["connections"][value])
+            except session.SettingsError:
+                raise ControlError("Freehand settings could not be read.") from None
+            except WorkbenchError as exc:
+                raise ControlError(str(exc)) from None
+        elif key == "reasoning_effort":
+            eff = self.effective_cfg()
+            model = eff.get("model")
+            offered = session.model_efforts(eff, model)
             if value not in offered:
                 raise ControlError(f"{model} takes the effort {ui.efforts_text(offered)}." if offered
                                    else f"The reasoning effort of {model} cannot be set.")
-        if key in session.CONVERSATION_DEFAULTS:
+        elif key in session.CONVERSATION_DEFAULTS:
             # Older pages used this endpoint to change the current conversation and the user default.
             if type(value) is not bool:
                 raise ControlError(f"{key} must be true or false.")
             session.save_setting(key, value)
             self.refresh_conversation_settings()
             return
-        if key == "compaction":
+        elif key == "compaction":
             from freehand.runtime.compaction import validate
             try:
                 value = validate(value)
             except ValueError as exc:
                 raise ControlError(str(exc)) from None
-        elif key not in ("model", "reasoning_effort") or not isinstance(value, str) or not value:
+        elif key != "model" or not isinstance(value, str) or not value:
             raise ControlError(f"{key} cannot be set here.")
         with self.lock:
             if self.busy and not between_turns:
+                if key == "connection":
+                    # A previously queued model/effort belonged to the outgoing connection.
+                    self.pending.pop("model", None)
+                    self.pending.pop("reasoning_effort", None)
+                    self.pending.pop("connection", None)
+                    self.pending["connection_switch"] = value
+                    return
                 self.pending[key] = value
                 if key == "model":                   # the connection belongs to the model chosen last
                     self.pending.pop("connection", None)
@@ -1647,6 +1709,38 @@ class Controller:
         self.suggestions.cancel()
         if connection:
             self.move(connection, value)
+            return
+        if key == "connection" and resolved_conn is not None:
+            from freehand import connections
+            from freehand.runtime import providers
+            new_provider = resolved_conn["provider"]
+            if new_provider != self.agent.provider.name:
+                try:
+                    self.agent.switch_api(resolved_conn["model"], new_provider,
+                                          **{k: v for k, v in resolved_conn.items() if k not in ("model", "provider")})
+                except ValueError as exc:
+                    raise ControlError(str(exc)) from None
+            stale = (*session.CONNECTION_SETTINGS, "accounts", "model_defaults", "connection_id")
+            cfg = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
+            for old_key in stale:
+                cfg.pop(old_key, None)
+            cfg.update(resolved_conn)
+            session._atomic_write_json(self.dir / "config.json", cfg)
+            for old_key in stale:
+                self.agent.cfg.pop(old_key, None)
+            self.agent.cfg.update(resolved_conn)
+            if hasattr(self.agent, "_ws_off"):
+                self.agent._ws_off = False
+            self.mine()                              # a switch of API is journaled
+            with session._settings_lock():
+                settings = connections.materialize(session.read_settings())
+                if value in settings["connections"]:
+                    p_cfg = settings["connections"][value]["config"]
+                    prov_name = p_cfg.get("provider") or providers.RESPONSES
+                    if not p_cfg.get("model") and not session.DEFAULT_MODELS.get(prov_name):
+                        p_cfg["model"] = resolved_conn["model"]
+                    connections.activate(settings, value)
+                    session.write_settings(settings)
             return
         changes: dict[str, Any] = {key: value}
         if key == "model":

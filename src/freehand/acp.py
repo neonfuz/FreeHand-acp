@@ -14,13 +14,15 @@ import sys
 import threading
 import time
 import uuid
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import __version__, acp_mcp, control, mcp, session, ui, usercommands
+from freehand import __version__, acp_mcp, connections, control, mcp, session, ui, usercommands
 from freehand.runtime import osutil
 from freehand.runtime.agent import Cancelled, SessionBusy, image_part
 from freehand.snapshots import SnapshotError
+from freehand.workbench import WorkbenchError
 
 MAX_BYTES = 16 * 1024 * 1024
 DIFF_MAX_CHARS = control.OUTPUT_MAX
@@ -329,8 +331,8 @@ class Conversation:
     def _cmd_status(self) -> str:
         if hasattr(self.ctl.agent, "sync"):
             self.ctl.agent.sync()
-        cfg, meta = self.ctl.agent.cfg, self.ctl.agent.meta
-        model = str(self.ctl.pending.get("model") or cfg.get("model") or "")
+        cfg, meta = self._effective_cfg(), self.ctl.agent.meta
+        model = str(cfg.get("model") or "")
         effort, offered = self.efforts(model)
         provider = str(cfg.get("provider") or "openai-responses")
         used = self.ctl.agent.context_est if self.ctl.agent.context_est is not None else meta.get("last_context_tokens")
@@ -717,42 +719,149 @@ class Conversation:
         finally:
             self.cancel_done.set()
 
+    def _effective_cfg(self) -> dict[str, Any]:
+        if hasattr(self.ctl, "effective_cfg"):
+            return self.ctl.effective_cfg()
+        return dict(self.ctl.agent.cfg)
+
+    def _compaction_config(self) -> dict[str, Any]:
+        raw = self._effective_cfg().get("compaction")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _compaction_enabled(self) -> bool:
+        return bool(self._compaction_config().get("enabled", False))
+
+    @staticmethod
+    def _same_connection(left: dict[str, Any], right: dict[str, Any]) -> bool:
+        if left.get("gateway") != right.get("gateway"):
+            return False
+        if left.get("gateway"):
+            return True
+        try:
+            return connections.identity(left) == connections.identity(right)
+        except ValueError:
+            return False
+
+    def connection_choices(
+            self, cfg: dict[str, Any] | None = None) -> tuple[str, list[dict[str, Any]], set[str]] | None:
+        """Current connection ID, select options, and saved profile IDs when 2+ saved connections exist."""
+        try:
+            profiles = connections.materialize(session.read_settings())["connections"]
+        except (session.SettingsError, WorkbenchError):
+            return None
+        if len(profiles) < 2:
+            return None
+        eff = cfg if cfg is not None else self._effective_cfg()
+        current: str | None = None
+        cid = eff.get("connection_id")
+        if isinstance(cid, str) and cid in profiles and self._same_connection(eff, profiles[cid]["config"]):
+            current = cid
+        else:
+            for candidate, profile in profiles.items():
+                if self._same_connection(eff, profile["config"]):
+                    current = candidate
+                    break
+        items: list[dict[str, Any]] = []
+        for candidate, profile in profiles.items():
+            p_cfg = profile["config"]
+            name = str(profile.get("name") or "").strip() or connections.label(p_cfg)
+            prov = str(p_cfg.get("provider") or "openai-responses")
+            default_model = p_cfg.get("model") or session.DEFAULT_MODELS.get(prov)
+            desc = f"{prov} · {default_model}" if default_model else prov
+            items.append({"value": candidate, "name": name, "description": desc})
+        if current is None:
+            current = "_session"
+            while current in profiles:
+                current += "_current"
+            prov = str(eff.get("provider") or "openai-responses")
+            model = eff.get("model")
+            desc = f"{prov} · {model}" if model else prov
+            items.insert(0, {"value": current, "name": connections.label(eff), "description": desc})
+        return current, items, set(profiles)
+
     def models(self) -> tuple[str, list[str]]:
         """The model the next turn uses and the models it can switch to: the same list as the /model picker."""
-        current = str(self.ctl.pending.get("model") or self.ctl.agent.cfg.get("model") or "")
+        eff = self._effective_cfg()
+        current = str(eff.get("model") or "")
         try:
-            listed = [m for m in ui.offered_models(self.ctl.agent.cfg) if isinstance(m, str) and m]
+            listed = [m for m in ui.offered_models(eff) if isinstance(m, str) and m]
         except Exception:  # noqa: BLE001  (no key or no network: the session's own model can still be chosen)
             listed = []
         return current, (listed if current in listed else [current, *listed])
 
     def efforts(self, model: str) -> tuple[Any, list[str]]:
-        offered = session.model_efforts(self.ctl.agent.cfg, model)
-        effort = self.ctl.pending.get("reasoning_effort") or self.ctl.agent.cfg.get("reasoning_effort")
+        eff = self._effective_cfg()
+        offered = session.model_efforts(eff, model)
+        effort = eff.get("reasoning_effort")
         return session.fit_effort(effort, offered), offered
 
     def options(self, listed: tuple[str, list[str]] | None = None) -> list[dict[str, Any]]:
+        eff = self._effective_cfg()
         current, models = listed or self.models()
-        options = [{"id": "model", "name": "Model", "category": "model", "type": "select",
-                    "description": "Used from the next turn of this session, and for new sessions.",
-                    "currentValue": current, "options": [{"value": m, "name": m} for m in models]}]
+        options: list[dict[str, Any]] = []
+        conn = self.connection_choices(eff)
+        if conn is not None:
+            conn_current, conn_items, _ = conn
+            options.append({"id": "connection", "name": "Connection", "type": "select",
+                            "description": "Saved provider connection used from the next turn, and for new sessions.",
+                            "currentValue": conn_current, "options": conn_items})
+        options.append({"id": "model", "name": "Model", "category": "model", "type": "select",
+                        "description": "Used from the next turn of this session, and for new sessions.",
+                        "currentValue": current, "options": [{"value": m, "name": m} for m in models]})
         effort, offered = self.efforts(current)
         if offered:
             options.append({"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level",
                             "type": "select", "currentValue": effort,
                             "options": [{"value": e, "name": ui.effort_label(e, offered)} for e in offered]})
+        options.append({"id": "compaction", "name": "Compaction", "type": "select",
+                        "description": "Automatically summarize older context when nearing the context window.",
+                        "currentValue": "auto" if self._compaction_enabled() else "off",
+                        "options": [{"value": "off", "name": "Off"}, {"value": "auto", "name": "Auto"}]})
         return options
 
     def legacy_models(self, listed: tuple[str, list[str]] | None = None) -> dict[str, Any]:
         current, models = listed or self.models()
         return {"currentModelId": current, "availableModels": [{"modelId": m, "name": m} for m in models]}
 
-    def choose(self, key: str, value: Any) -> tuple[str, list[str]]:
-        """Switch the model or effort. During a turn the controller keeps it for when the turn is over, as in the
-        other interfaces: a turn does not change model halfway, and the turn's end reports what was applied."""
-        listed = self.models()
+    def choose(self, key: str, value: Any) -> tuple[str, list[str]] | None:
+        """Switch connection, model, effort, or compaction. During a turn the controller keeps it for when the turn is
+        over, as in the other interfaces: a turn does not change connection or model halfway, and the turn's end
+        reports what was applied."""
         if not isinstance(value, str) or not value:
             raise RpcError(-32602, "value must be a nonempty string.")
+        if key == "compaction":
+            if value not in ("off", "auto"):
+                raise RpcError(-32602, "Compaction must be 'off' or 'auto'.")
+            comp = deepcopy(self._compaction_config())
+            comp["enabled"] = value == "auto"
+            with self.lock:
+                self.switched = self.switched or self.active
+            try:
+                self.ctl.configure("compaction", comp)
+            except control.ControlError as exc:
+                raise RpcError(-32000, str(exc)) from None
+            if self.ctl.pending:
+                with self.lock:
+                    self.switched = True
+            return None
+        if key == "connection":
+            conn = self.connection_choices()
+            if conn is None or value not in {item["value"] for item in conn[1]}:
+                raise RpcError(-32602, "Unknown connection.")
+            if value not in conn[2]:
+                # Unsaved current session entry (e.g. CLI override): re-selecting it is a no-op.
+                return None
+            with self.lock:
+                self.switched = self.switched or self.active
+            try:
+                self.ctl.configure("connection", value)
+            except control.ControlError as exc:
+                raise RpcError(-32000, str(exc)) from None
+            if self.ctl.pending:
+                with self.lock:
+                    self.switched = True
+            return None
+        listed = self.models()
         if key == "model" and value not in listed[1]:
             raise RpcError(-32602, "Unknown model for this session.")
         if key == "reasoning_effort" and value not in self.efforts(listed[0])[1]:
@@ -767,7 +876,7 @@ class Conversation:
         if self.ctl.pending:
             with self.lock:
                 self.switched = True
-        return str(self.ctl.pending.get("model") or self.ctl.agent.cfg.get("model") or ""), listed[1]
+        return str(self._effective_cfg().get("model") or ""), listed[1]
 
     def replay(self) -> None:
         for event in control.history(self.ctl.dir):
@@ -888,7 +997,8 @@ class Server:
             conv.cancel()
         elif method == "session/set_config_option":
             key = string(params, "configId")
-            if key not in ("model", "reasoning_effort") or params.get("type", "select") == "boolean":
+            if (key not in ("connection", "model", "reasoning_effort", "compaction")
+                    or params.get("type", "select") == "boolean"):
                 raise RpcError(-32602, "Unknown or unsupported configId.")
             return {"configOptions": conv.options(conv.choose(key, params.get("value")))}
         elif method == "session/set_model":

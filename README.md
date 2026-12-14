@@ -15,7 +15,45 @@
 
 <p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.ja.md">日本語</a> · <a href="README.ko.md">한국어</a> · <a href="README.fr.md">Français</a> · <a href="README.es.md">Español</a></p>
 
-# Freehand
+# freehand-acp
+
+> **Fork of [microsoft/FreeHand](https://github.com/microsoft/FreeHand) with extended
+> [ACP (Agent Client Protocol)](docs/acp.md) capabilities.**
+> Freehand's core agent loop, single `bash` tool, and model-facing behavior stay unchanged; this fork expands
+> `freehand acp` so ACP editors and clients (such as T3 Code, Zed, and JetBrains) can use Freehand's full
+> session feature set natively.
+
+### What's added in this fork
+
+- **Model, reasoning effort, connection, and compaction selection**: `session/new`, `session/load`,
+  `session/resume`, and `session/fork` expose `configOptions` for `model`, `reasoning_effort` (`thought_level`),
+  `compaction` (`off` / `auto`), and saved `connection` switching (when 2+ connections are configured), plus the
+  legacy `models` field and `session/set_config_option` / `session/set_model` with mid-turn deferral.
+- **Usage, compaction visibility, and safe error diagnostics**: live `usage_update` notifications (context
+  tokens, context window, and cumulative USD cost), per-turn token deltas in `session/prompt` responses,
+  compaction start/completion/skip notices with reload replay, and sanitized stop/error classification.
+- **Native slash commands and dynamic skills**: `available_commands_update` advertises local ACP commands
+  (`/compact`, `/undo`, `/diff`, `/status`, `/usage`, `/rename`, `/skills`, `/mcp`, `/help`) alongside
+  `/init`, `/review`, discovered skills, and user/trusted-project `.freehand/commands/*.md` files.
+- **Session discovery and lifecycle**: `session/list` (with resolved `cwd` filtering and cursor pagination),
+  `session/fork` (including forking into a different `cwd` / Git worktree with fresh snapshots and MCP bindings),
+  `session/resume` (reconnect without replaying history), `session/close`, and `session_info_update`.
+- **Richer tool calls, locations, and inline diffs**: conservative `read` / `search` / `execute` classification
+  for simple `bash` commands, clickable in-workdir `locations`, structured `rawOutput`, and bounded turn-end
+  snapshot-backed `diff` content blocks (live and replayed on `session/load`).
+- **Mid-turn steering and message queuing**: `_session/steering` (`steer` and `queue` modes, `promptRequired`
+  and `startNewTurn` idle behaviors) and `_session/unqueue`, advertised via `_meta.steering` while keeping
+  standard ACP v1 `session/prompt` single-flight.
+
+Install this fork directly with [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv tool install --python 3.12 git+https://github.com/neonfuz/FreeHand
+```
+
+See [docs/acp.md](docs/acp.md) for the complete ACP protocol surface and configuration guide.
+
+---
 
 <!-- agentopt-series-line:start -->
 > 🧭 **Freehand is part of the AgentOpt series**, which covers each part of an agent system: [SkillLens](https://microsoft.github.io/SkillLens/) · [SkillOpt](https://microsoft.github.io/SkillOpt/) · [Resource2Skill](https://microsoft.github.io/Resource2Skill/) · [EnvOpt](https://microsoft.github.io/EnvOpt/) · [EvalOpt](https://microsoft.github.io/EvalOpt/) · **Freehand**. See the [AgentOpt series page](https://microsoft.github.io/SkillOpt/agentopt/).

@@ -82,13 +82,15 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 
 - `initialize`: negotiates protocol version 1 and declares only implemented capabilities.
 - `session/new`: creates a normal Freehand session in an existing absolute `cwd`.
-- `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output
-  and final tool status. The result reports the turn's stop reason. Invalid or unsupported content is rejected.
-  A retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.
+- `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output,
+  final tool status, context-usage updates (`usage_update`) and compaction notices. The result reports the turn's stop
+  reason and per-turn token `usage` when tokens were used. Invalid or unsupported content is rejected. A retry notice
+  separates restarted model output; already-streamed partial text cannot be retracted over ACP.
 - `session/cancel`: stops the model request and running command, including an active session MCP request. The original
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
-- `session/load`: uses an exact Freehand session ID, replays saved messages and tools, and binds the client's current
-  MCP servers. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
+- `session/load`: uses an exact Freehand session ID, replays saved messages, tools and compaction notices, emits a
+  `usage_update` when prior usage exists, and binds the client's current MCP servers. The supplied `cwd` must match the
+  saved working directory. History is replayed, not re-executed.
 - `session/set_config_option` and the older `session/set_model`: switch the model or reasoning effort (below).
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
@@ -137,6 +139,24 @@ turns and `session/load` use it, and it also becomes the default for new session
 that arrives during a prompt is accepted and reported as the current value, but it takes effect when that turn ends,
 because a turn does not change models halfway. Before that prompt's result, a `config_option_update` notification
 reports the options that were actually applied.
+
+## Usage, compaction and errors
+
+- **Context window and cost (`usage_update`)**: after each model response during a turn, after compaction or a
+  transcript edit (using the post-edit token estimate), and on `session/load` when the session has prior usage,
+  Freehand emits a `session/update` with `sessionUpdate: "usage_update"`, `used` (tokens currently in context), `size`
+  (configured `context_window`, or `0` when unknown), and `cost: {"amount": ..., "currency": "USD"}` when session cost
+  is known and tracked.
+- **Per-turn `usage` in `session/prompt`**: when a prompt consumes tokens, the response includes `"usage"` with the
+  turn's deltas (`inputTokens`, `outputTokens`, `totalTokens`, plus optional `cachedReadTokens`, `cachedWriteTokens`
+  and `thoughtTokens` when nonzero). Prompts cancelled before a model response completes omit `"usage"`.
+- **Compaction visibility**: when context compaction runs during a turn, Freehand emits a start notice, a completion or
+  skip notice, and an updated `usage_update` with the post-compaction estimate. Saved compaction notices are also
+  replayed during `session/load`.
+- **Stop and error diagnostics**: usage limits (`stopped_usage_limit`) and session cost limits (`stopped_max_cost`)
+  return Freehand's safe summary. Provider, authentication and network failures are classified into actionable
+  JSON-RPC errors (`-32000` for authentication failures, `-32603` for rate limits, quota, server and connection errors)
+  without echoing raw provider bodies, API keys, tokens, headers or private MCP URLs.
 
 ## Session MCP
 

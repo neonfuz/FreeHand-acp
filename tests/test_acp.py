@@ -138,7 +138,10 @@ def test_prompt_bash_stream_and_reload(peers, tmp_path):
         peer = peers()
         peer.initialize()
         sid = peer.new(tmp_path)
-        assert peer.response(peer.prompt(sid, "write a file"))["result"] == {"stopReason": "end_turn"}
+        result = peer.response(peer.prompt(sid, "write a file"))["result"]
+        assert result["stopReason"] == "end_turn"
+        assert result["usage"] == {"inputTokens": 2001, "outputTokens": 100, "totalTokens": 2101,
+                                   "cachedReadTokens": 1800, "thoughtTokens": 40}
         assert (tmp_path / "result.txt").read_text() == "acp-demo"
         assert "Done ✓" in "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
         starts = updates(peer, "tool_call")
@@ -175,7 +178,7 @@ def test_cancel_running_command_and_continue(peers, tmp_path):
         busy = peer.response(peer.prompt(sid, "must not steer"))
         assert "error" in busy
         peer.send("session/cancel", {"sessionId": sid}, notification=True)
-        assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
+        assert peer.response(rid)["result"]["stopReason"] == "cancelled"
         with pytest.raises(ProcessLookupError):
             os.kill(pid, 0)
         assert not (tmp_path / "should-not-exist").exists()
@@ -508,7 +511,7 @@ def test_a_prompt_another_process_took_first_is_reported_as_not_sent(tmp_path):
         assert not srv.requests
         assert [e for e in control.history(ctl.dir) if e["type"] == "user"] == []
         ctl.worker.join(5)
-        assert ask(4, "session/prompt", prompt)["result"] == {"stopReason": "end_turn"}
+        assert ask(4, "session/prompt", prompt)["result"]["stopReason"] == "end_turn"
         assert [e["text"] for e in control.history(ctl.dir) if e["type"] == "user"] == ["never recorded"]
     finally:
         server.close()
@@ -583,7 +586,7 @@ def test_model_selection_lists_switches_persists_and_rejects_unknown_ids(peers, 
         changed = peer.request("session/set_config_option", {"sessionId": sid, "configId": "reasoning_effort",
                                                              "value": "low"})
         assert options(changed)["reasoning_effort"]["currentValue"] == "low"
-        assert peer.response(peer.prompt(sid, "hi"))["result"] == {"stopReason": "end_turn"}
+        assert peer.response(peer.prompt(sid, "hi"))["result"]["stopReason"] == "end_turn"
         assert srv.requests[-1]["model"] == "offline-large"
         assert srv.requests[-1]["reasoning"]["effort"] == "low"
 
@@ -599,7 +602,7 @@ def test_model_selection_lists_switches_persists_and_rejects_unknown_ids(peers, 
                 ("session/set_model", {"sessionId": "unknown", "modelId": "offline"})):
             assert peer.response(peer.send(method, params))["error"]["code"] == -32602, (method, params)
         assert saved_model(sid) == "offline"
-        assert peer.response(peer.prompt(sid, "again"))["result"] == {"stopReason": "end_turn"}
+        assert peer.response(peer.prompt(sid, "again"))["result"]["stopReason"] == "end_turn"
         assert srv.requests[-1]["model"] == "offline"
         peer.request("session/set_model", {"sessionId": sid, "modelId": "offline-large"})
         peer.close()
@@ -610,7 +613,7 @@ def test_model_selection_lists_switches_persists_and_rejects_unknown_ids(peers, 
         assert options(loaded)["model"]["currentValue"] == "offline-large"
         assert options(loaded)["reasoning_effort"]["currentValue"] == "low"
         assert loaded["models"]["currentModelId"] == "offline-large"
-        assert resumed.response(resumed.prompt(sid, "resume"))["result"] == {"stopReason": "end_turn"}
+        assert resumed.response(resumed.prompt(sid, "resume"))["result"]["stopReason"] == "end_turn"
         assert srv.requests[-1]["model"] == "offline-large"
     finally:
         srv.close()
@@ -630,11 +633,11 @@ def test_model_switch_during_a_prompt_applies_to_the_next_turn(peers, tmp_path):
                                                              "value": "offline-large"})
         assert options(changed)["model"]["currentValue"] == "offline-large"
         assert saved_model(sid) == "offline"          # not halfway through the turn
-        assert peer.response(running)["result"] == {"stopReason": "end_turn"}
+        assert peer.response(running)["result"]["stopReason"] == "end_turn"
         assert [r["model"] for r in srv.requests] == ["offline", "offline"]
         assert options(updates(peer, "config_option_update")[-1])["model"]["currentValue"] == "offline-large"
         assert saved_model(sid) == "offline-large"
-        assert peer.response(peer.prompt(sid, "next"))["result"] == {"stopReason": "end_turn"}
+        assert peer.response(peer.prompt(sid, "next"))["result"]["stopReason"] == "end_turn"
         assert srv.requests[-1]["model"] == "offline-large"
     finally:
         srv.close()
@@ -654,3 +657,250 @@ def test_model_list_falls_back_to_the_session_model_when_the_service_lists_none(
         assert peer.request("session/set_model", {"sessionId": made["sessionId"], "modelId": "offline"}) == {}
     finally:
         srv.close()
+
+
+def configure_with(srv, **extra):
+    session.write_settings({"api_base": srv.url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+                            "model": "offline", "session_titles": "off", **extra})
+
+
+def test_usage_updates_during_turn_per_turn_deltas_and_load(peers, tmp_path):
+    srv = FakeResponses([[call("bash", 1, command="printf ok")], [say("turn one")], [say("turn two")]])
+    configure_with(srv, model="gpt-6-sol", context_window=128000)
+    try:
+        peer = peers()
+        peer.initialize()
+        empty_sid = peer.new(tmp_path)
+        sid = peer.new(tmp_path)
+
+        r1 = peer.response(peer.prompt(sid, "first"))["result"]
+        assert r1 == {"stopReason": "end_turn",
+                      "usage": {"inputTokens": 2001, "outputTokens": 100, "totalTokens": 2101,
+                                "cachedReadTokens": 1800, "thoughtTokens": 40}}
+        seen = updates(peer, "usage_update")
+        assert len(seen) == 2
+        assert seen[0]["used"] == 1000 and seen[0]["size"] == 128000
+        assert seen[1]["used"] == 1001 and seen[1]["size"] == 128000
+        assert seen[0]["cost"]["currency"] == "USD" and seen[0]["cost"]["amount"] > 0
+        assert seen[1]["cost"]["amount"] > seen[0]["cost"]["amount"]
+
+        r2 = peer.response(peer.prompt(sid, "second"))["result"]
+        assert r2 == {"stopReason": "end_turn",
+                      "usage": {"inputTokens": 1002, "outputTokens": 50, "totalTokens": 1052,
+                                "cachedReadTokens": 900, "thoughtTokens": 20}}
+        seen = updates(peer, "usage_update")
+        assert len(seen) == 3 and seen[2]["used"] == 1002
+        final_cost = seen[2]["cost"]["amount"]
+        assert final_cost > seen[1]["cost"]["amount"]
+        peer.close()
+
+        resumed = peers()
+        resumed.initialize()
+        resumed.request("session/load", {"sessionId": empty_sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert updates(resumed, "usage_update") == []
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        loaded = updates(resumed, "usage_update")
+        assert loaded == [{"sessionUpdate": "usage_update", "used": 1002, "size": 128000,
+                           "cost": {"amount": final_cost, "currency": "USD"}}]
+    finally:
+        srv.close()
+
+
+def test_usage_update_omits_unknown_cost_and_handles_cancel_without_usage(peers, tmp_path):
+    entered, release = threading.Event(), threading.Event()
+
+    def block(_):
+        entered.set()
+        release.wait(5)
+        return [say("late")]
+
+    srv = FakeResponses([[say("no pricing")], block])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "hi"))["result"]["stopReason"] == "end_turn"
+        assert updates(peer, "usage_update") == [{"sessionUpdate": "usage_update", "used": 1000, "size": 0}]
+
+        rid = peer.prompt(sid, "cancel before usage")
+        assert entered.wait(3)
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(rid)["result"] == {"stopReason": "cancelled"}
+        release.set()
+    finally:
+        release.set()
+        srv.close()
+
+
+def test_turn_usage_includes_cache_write_and_transcript_edit_emits_usage_update(tmp_path):
+    from types import SimpleNamespace
+    from freehand.acp import Conversation
+    messages = []
+    meta = {"input_tokens": 100, "output_tokens": 20, "cached_tokens": 10, "cache_write_tokens": 5,
+            "reasoning_tokens": 0, "last_context_tokens": 100, "model_calls": 1, "cost_usd": 0.01, "cost_known": True}
+    agent = SimpleNamespace(meta=meta, cfg={"context_window": 32000}, context_est=None)
+    conv = Conversation(SimpleNamespace(dir=tmp_path, listeners=[], agent=agent), None, messages.append)
+    start = conv._meta_usage()
+    meta.update(input_tokens=600, output_tokens=70, cached_tokens=210, cache_write_tokens=105, reasoning_tokens=15)
+    assert conv._turn_usage(start) == {"inputTokens": 500, "outputTokens": 50, "totalTokens": 550,
+                                       "cachedReadTokens": 200, "cachedWriteTokens": 100, "thoughtTokens": 15}
+    conv.active = True
+    agent.context_est = 420
+    conv.event({"type": "context_edit", "note": "600 → ≈420 tokens (-30%)"})
+    assert messages[-1]["params"]["update"] == {"sessionUpdate": "usage_update", "used": 420, "size": 32000,
+                                                "cost": {"amount": 0.01, "currency": "USD"}}
+
+
+def test_compaction_emits_notices_post_compaction_usage_and_replays_on_load(peers, tmp_path):
+    big = "x" * 12000
+    srv = FakeResponses([[say("old progress\n" + "y" * 6000)],
+                         [say("compact summary")],
+                         [say("after compaction")]])
+    configure_with(srv, model="gpt-6-sol", context_window=64000,
+                   compaction={"enabled": True, "threshold_tokens": 1500, "keep_recent_tokens": 100})
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        assert peer.response(peer.prompt(sid, "old request\n" + big))["result"]["stopReason"] == "end_turn"
+        before_updates = len(updates(peer, "usage_update"))
+        before_chunks = len(updates(peer, "agent_message_chunk"))
+
+        r2 = peer.response(peer.prompt(sid, "recent request\n" + "z" * 400))["result"]
+        assert r2["stopReason"] == "end_turn"
+        # Turn 2 ran both the compaction summary call and the continuation call.
+        assert r2["usage"]["inputTokens"] == 1001 + 1002
+        new_text = "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk")[before_chunks:])
+        assert "[Compacting context…]" in new_text
+        assert "[Context compacted:" in new_text
+        assert "after compaction" in new_text
+        turn2_usage = updates(peer, "usage_update")[before_updates:]
+        # First update comes from compaction (post-compaction estimate), second from the continuation model call.
+        assert len(turn2_usage) == 2
+        assert turn2_usage[0]["size"] == 64000 and turn2_usage[0]["used"] > 0 and turn2_usage[0]["used"] != 1001
+        assert turn2_usage[1]["used"] == 1002 and turn2_usage[1]["cost"]["amount"] > 0
+        peer.close()
+
+        resumed = peers()
+        resumed.initialize()
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        replayed = "".join(u["content"]["text"] for u in updates(resumed, "agent_message_chunk"))
+        assert "[Context compacted:" in replayed
+        assert updates(resumed, "usage_update")[-1]["used"] == 1002
+    finally:
+        srv.close()
+
+
+def test_compaction_failed_notice_is_sanitized_live_and_on_replay(tmp_path):
+    from types import SimpleNamespace
+    from freehand import acp
+    messages = []
+    meta = {"input_tokens": 500, "output_tokens": 20, "last_context_tokens": 500, "model_calls": 1,
+            "cost_usd": 0.0, "cost_known": False}
+    agent = SimpleNamespace(meta=meta, cfg={"context_window": 16000}, context_est=None)
+    conv = acp.Conversation(SimpleNamespace(dir=tmp_path, listeners=[], agent=agent), None, messages.append)
+    conv.active = True
+    conv.event({"type": "compaction_failed", "error": "the summary would not reduce the context"})
+    conv.event({"type": "compaction_failed",
+                "error": "gw.internal is failing (HTTP 500): Bearer sk-secret-999 https://private-mcp.local/x"})
+    texts = [m["params"]["update"]["content"]["text"] for m in messages
+             if m["params"]["update"]["sessionUpdate"] == "agent_message_chunk"]
+    assert "[Context compaction skipped: the summary would not reduce the context]" in texts[0]
+    assert "HTTP 500" in texts[1]
+    assert "sk-secret-999" not in texts[1] and "private-mcp.local" not in texts[1] and "gw.internal" not in texts[1]
+    assert any(m["params"]["update"]["sessionUpdate"] == "usage_update" for m in messages)
+
+
+def test_usage_limit_cost_limit_and_sanitized_error_classification(peers, tmp_path):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from fakes import SERVER_POLL_INTERVAL, send_json
+    from freehand import acp
+    responses = [
+        (429, {"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "limit"}}),
+        (401, {"error": {"code": "invalid_api_key",
+                         "message": "Invalid key sk-secret-401 Authorization: Bearer tok https://mcp.private/v1"}}),
+        (404, {"error": {"code": "model_not_found", "message": "No model secret-url https://mcp.private/v2"}}),
+        (500, {"error": {"message": "Upstream x-api-key: sk-secret-500 failed"}}),
+    ]
+
+    class ErrorHandler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(n)
+            status, payload = responses.pop(0)
+            send_json(self, status, payload)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), ErrorHandler)
+    url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": SERVER_POLL_INTERVAL}, daemon=True).start()
+    try:
+        session.write_settings({"api_base": url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+                                "model": "offline", "session_titles": "off", "request_max_retries": 0,
+                                "stream_max_retries": 0})
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+
+        limit = peer.response(peer.prompt(sid, "hit usage limit"))["error"]
+        assert "Usage limit reached" in limit["message"] and "chatgpt.com" in limit["message"]
+
+        unauth = peer.response(peer.prompt(sid, "bad key"))["error"]
+        assert unauth["code"] == -32000 and "401" in unauth["message"] and "freehand login" in unauth["message"]
+        assert "sk-secret-401" not in unauth["message"] and "mcp.private" not in unauth["message"]
+        assert "Bearer" not in unauth["message"]
+
+        missing = peer.response(peer.prompt(sid, "missing model"))["error"]
+        assert missing["code"] == -32603 and "404" in missing["message"]
+        assert "mcp.private" not in missing["message"]
+
+        server_err = peer.response(peer.prompt(sid, "server error"))["error"]
+        assert server_err["code"] == -32603 and "500" in server_err["message"]
+        assert "sk-secret-500" not in server_err["message"] and "x-api-key" not in server_err["message"]
+        peer.close()
+
+        # Verify stopped_max_cost returns its actionable summary rather than a generic fallback.
+        srv = FakeResponses([[say("expensive")]])
+        try:
+            configure_with(srv, model="gpt-6-sol")
+            peer = peers()
+            peer.initialize()
+            cost_sid = peer.new(tmp_path)
+            cfg_path = session.sessions_dir() / cost_sid / "config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["max_cost_usd"] = 0.0001
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            peer.request("session/load", {"sessionId": cost_sid, "cwd": str(tmp_path), "mcpServers": []})
+            assert peer.response(peer.prompt(cost_sid, "first"))["result"]["stopReason"] == "end_turn"
+            capped = peer.response(peer.prompt(cost_sid, "second"))["error"]
+            assert capped["code"] == -32603 and "max_cost_usd" in capped["message"]
+            peer.close()
+        finally:
+            srv.close()
+
+        # Verify classify_error covers remaining categories without ever echoing raw bodies or secrets.
+        for raw, want_code, want_word in (
+            ("api.openai.com says the account has no credit or quota left (HTTP 402): sk-leak", -32603, "quota"),
+            ("api.openai.com refused the request (HTTP 403): Bearer secret", -32603, "403"),
+            ("The request is too large for api.openai.com (HTTP 413): https://priv.local/x", -32603, "413"),
+            ("api.openai.com is limiting requests from this account (HTTP 429): Bearer secret", -32603, "429"),
+            ("api.openai.com answered HTTP 400: Authorization: Bearer secret", -32603, "400"),
+            ("api.openai.com sent a reply that could not be read: secret-body", -32603, "unreadable"),
+            ("No answer from 127.0.0.1: nothing is listening at 127.0.0.1:9999 (the connection was refused)",
+             -32603, "refused"),
+            ("No answer from priv.internal: the service's address could not be found (DNS)", -32603, "dns"),
+            ("No answer from priv.internal: the service did not answer in time", -32603, "timed out"),
+            ("not signed in with ChatGPT; run `freehand login`", -32000, "freehand login"),
+            ("RuntimeError('Bearer sk-secret https://private-mcp.local/secret')", -32603, "internal error"),
+        ):
+            code, msg = acp.classify_error(raw)
+            assert code == want_code and want_word in msg.lower(), (raw, code, msg)
+            for secret in ("sk-leak", "sk-secret", "Bearer", "secret-body", "priv.local", "priv.internal",
+                           "private-mcp.local", "127.0.0.1:9999"):
+                assert secret not in msg, (raw, msg)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()

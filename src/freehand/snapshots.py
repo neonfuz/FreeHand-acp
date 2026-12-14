@@ -362,6 +362,20 @@ class Snapshots:
                     found[path] = (mode, oid)
         return found
 
+    def _tree_meta(self, commit: str, paths: list[str]) -> dict[str, tuple[str, str, int | None]]:
+        """path -> (mode, object id, byte size or None) in *commit*, for those of *paths* it has."""
+        wanted, found = set(paths), {}
+        for i in range(0, len(paths), 200):
+            out = self._git("ls-tree", "-r", "-l", "-z", "--full-tree", commit, "--", *paths[i:i + 200])
+            for row in out.split("\0"):
+                meta, _, path = row.partition("\t")
+                if path in wanted:
+                    parts = meta.split()
+                    if len(parts) >= 4:
+                        mode, _, oid, size = parts[0], parts[1], parts[2], parts[3]
+                        found[path] = (mode, oid, int(size) if size.isdigit() else None)
+        return found
+
     def _blob(self, oid: str) -> bytes:
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         out = subprocess.run([*GIT, f"--git-dir={self.git_dir}", "cat-file", "blob", oid], capture_output=True,
@@ -369,6 +383,62 @@ class Snapshots:
         if out.returncode != 0:
             raise SnapshotError(out.stderr.decode("utf-8", "replace").strip()[:500])
         return out.stdout
+
+    def file_texts(
+        self,
+        commit: str,
+        to: str,
+        paths: list[str],
+        *,
+        max_file_bytes: int = 64 * 1024,
+        max_total_bytes: int = 256 * 1024,
+        max_files: int = 20,
+    ) -> dict[str, tuple[str | None, str]]:
+        """Before/after UTF-8 text for *paths* between *commit* and *to*, skipping binary, non-regular, or oversized
+        files. Returns path -> (old_text, new_text) with old_text=None for added files and new_text="" for deletions."""
+        if not paths or max_files <= 0 or max_file_bytes < 0 or max_total_bytes < 0:
+            return {}
+        if not (self.git_dir / "HEAD").exists():
+            raise SnapshotError("snapshot repository does not exist")
+        regular = ("100644", "100755")
+        out: dict[str, tuple[str | None, str]] = {}
+        total_bytes = 0
+        with self._locked():
+            before_tree = self._tree_meta(commit, paths)
+            after_tree = self._tree_meta(to, paths)
+            for path in paths:
+                if len(out) >= max_files:
+                    break
+                if path in out:
+                    continue
+                before = before_tree.get(path)
+                after = after_tree.get(path)
+                if before is None and after is None:
+                    continue
+                if before is not None and (before[0] not in regular or before[2] is None or before[2] > max_file_bytes):
+                    continue
+                if after is not None and (after[0] not in regular or after[2] is None or after[2] > max_file_bytes):
+                    continue
+                need = (before[2] if before is not None else 0) + (after[2] if after is not None else 0)
+                if total_bytes + need > max_total_bytes:
+                    continue
+                old_raw = self._blob(before[1]) if before is not None else None
+                new_raw = self._blob(after[1]) if after is not None else None
+                if old_raw is not None and (len(old_raw) > max_file_bytes or b"\0" in old_raw):
+                    continue
+                if new_raw is not None and (len(new_raw) > max_file_bytes or b"\0" in new_raw):
+                    continue
+                actual = (len(old_raw) if old_raw is not None else 0) + (len(new_raw) if new_raw is not None else 0)
+                if total_bytes + actual > max_total_bytes:
+                    continue
+                try:
+                    old_text = old_raw.decode("utf-8") if old_raw is not None else None
+                    new_text = new_raw.decode("utf-8") if new_raw is not None else ""
+                except UnicodeDecodeError:
+                    continue
+                total_bytes += actual
+                out[path] = (old_text, new_text)
+        return out
 
     def _text(self, version: Any) -> bytes | None:
         """A version's bytes when lines can be merged: not absent, binary, a link or a nested repository."""

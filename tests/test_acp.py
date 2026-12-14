@@ -1841,3 +1841,294 @@ def test_session_info_update_on_rename_auto_title_and_load(peers, tmp_path):
         assert any(m.get("params", {}).get("update") is loaded_info for m in peer2.seen[load_idx + 1:])
     finally:
         srv.close()
+
+
+def assert_valid_tool_update(update):
+    kind = update.get("sessionUpdate")
+    assert kind in ("tool_call", "tool_call_update"), update
+    assert isinstance(update.get("toolCallId"), str) and update["toolCallId"]
+    if kind == "tool_call":
+        assert isinstance(update.get("title"), str) and update["title"]
+        assert update.get("kind") in ("read", "edit", "delete", "move", "search", "execute",
+                                      "think", "fetch", "switch_mode", "other")
+    if "locations" in update:
+        assert isinstance(update["locations"], list) and update["locations"]
+        for loc in update["locations"]:
+            assert isinstance(loc.get("path"), str) and os.path.isabs(loc["path"])
+            if "line" in loc:
+                assert type(loc["line"]) is int and loc["line"] >= 0
+    for item in update.get("content", []):
+        if item.get("type") == "diff":
+            assert isinstance(item.get("path"), str) and os.path.isabs(item["path"])
+            assert item.get("oldText") is None or isinstance(item.get("oldText"), str)
+            assert isinstance(item.get("newText"), str)
+        else:
+            assert item.get("type") == "content"
+    try:
+        from acp.schema import SessionNotification, ToolCallProgress, ToolCallStart
+    except ImportError:
+        return
+    (ToolCallStart if kind == "tool_call" else ToolCallProgress).model_validate(update)
+    SessionNotification.model_validate({"sessionId": "test", "update": update})
+
+
+def test_bash_kind_classifier_and_location_extraction_edge_cases(tmp_path):
+    from freehand import acp
+    work = tmp_path / "work"
+    sub = work / "src"
+    sub.mkdir(parents=True)
+    app = sub / "app.py"
+    app.write_text("line1\nline2\n")
+    pattern_file = work / "needle"
+    pattern_file.write_text("not a target when used as pattern\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n")
+    escape_link = work / "escape.txt"
+    escape_link.symlink_to(outside)
+    many = []
+    for i in range(12):
+        p = work / f"f{i}.txt"
+        p.write_text(f"{i}\n")
+        many.append(f"f{i}.txt")
+
+    for cmd in (
+        "cat src/app.py", "head -n 5 src/app.py", "tail -n +2 src/app.py", "nl -ba src/app.py",
+        "wc -l src/app.py", "ls -la src", "stat src/app.py", "file src/app.py", "tree src",
+        "sed -n '10,20p' src/app.py", "sed -En '5p' src/app.py", "sed --quiet -e '2,4p' src/app.py",
+    ):
+        assert acp._inspect_bash(cmd, work)[0] == "read", cmd
+
+    for cmd in (
+        "rg 'foo|bar' src/app.py", "grep needle src/app.py", "egrep 'a|b' src/app.py",
+        "fgrep needle src/app.py", "ag needle src/app.py", "fd app src", "find src -name '*.py'",
+        "git status", "git diff src/app.py", "git --no-pager log -n 5 src/app.py",
+        "git show HEAD", "git grep needle src/app.py", "git ls-files",
+    ):
+        assert acp._inspect_bash(cmd, work)[0] == "search", cmd
+
+    for cmd in (
+        "cat src/app.py | head -n 1", "cat src/app.py > out.txt", "cat src/app.py>out.txt",
+        "cat src/app.py >> out.txt", "cat < src/app.py", "cat src/app.py; ls",
+        "cat src/app.py && ls", "cat src/app.py || ls", "cat src/app.py &",
+        "cat `echo src/app.py`", "cat $(echo src/app.py)", "cat src/app.py\nls",
+        "cat 'unclosed", "sed -i 's/a/b/' src/app.py", "sed -i.bak 's/a/b/' src/app.py",
+        "sed -ni '1p' src/app.py", "sed -n --in-place '1p' src/app.py", "sed 's/a/b/' src/app.py",
+        "sed -n -f rules.sed src/app.py", "find . -exec rm {} +", "find . -execdir ls {} +",
+        "find . -ok ls {} \\;", "find . -delete", "fd -x rm", "fd --exec-batch rm",
+        "git commit -m test", "git -c core.pager=sh diff", "git diff --output=out.txt",
+        "rg --pre=sh needle src/app.py", "./cat src/app.py", "python3 src/app.py",
+    ):
+        assert acp._inspect_bash(cmd, work)[0] == "execute", cmd
+
+    # Line numbers and strict in-workdir file filtering.
+    kind, locs = acp._inspect_bash(
+        f"sed -n '10,20p' src/app.py {outside} ../outside.txt escape.txt src nonexistent.py", work)
+    assert kind == "read" and locs == [{"path": str(app.resolve()), "line": 10}]
+
+    kind, locs = acp._inspect_bash("tail -n +7 src/app.py", work)
+    assert kind == "read" and locs == [{"path": str(app.resolve()), "line": 7}]
+
+    # Search pattern token is skipped even when a same-named file exists in cwd.
+    kind, locs = acp._inspect_bash("rg needle src/app.py", work)
+    assert kind == "search" and locs == [{"path": str(app.resolve())}]
+
+    # Locations are capped at TOOL_LOCATIONS_MAX (10).
+    kind, locs = acp._inspect_bash("cat " + " ".join(many), work)
+    assert kind == "read" and len(locs) == acp.TOOL_LOCATIONS_MAX
+
+
+def test_tool_call_kinds_locations_and_raw_output_live_and_replayed(peers, tmp_path):
+    work = tmp_path / "work"
+    (work / "src").mkdir(parents=True)
+    app = work / "src" / "app.py"
+    app.write_text("one\ntwo needle\nthree\nfour\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside\n")
+
+    srv = FakeResponses([
+        [call("bash", 1, command=f"sed -n '2,3p' src/app.py {outside}", description="Read lines")],
+        [call("bash", 2, command="grep needle src/app.py", description="Search needle")],
+        [call("bash", 3, command="cat src/app.py | head -n 1", description="Pipeline read")],
+        [call("bash", 4, command=f"{sys.executable} -c 'import sys; print(\"boom\"); sys.exit(3)'",
+              description="Run failing script")],
+        [say("All checked")],
+    ])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(work)
+        assert peer.response(peer.prompt(sid, "inspect files"))["result"]["stopReason"] == "end_turn"
+
+        tool_starts = updates(peer, "tool_call")
+        tool_ends = updates(peer, "tool_call_update")
+        for upd in (*tool_starts, *tool_ends):
+            assert_valid_tool_update(upd)
+
+        assert [t["kind"] for t in tool_starts] == ["read", "search", "execute", "execute"]
+        assert tool_starts[0]["locations"] == [{"path": str(app.resolve()), "line": 2}]
+        assert tool_starts[1]["locations"] == [{"path": str(app.resolve())}]
+        assert "locations" not in tool_starts[2]
+        assert "locations" not in tool_starts[3]
+
+        final_by_id = {}
+        for upd in tool_ends:
+            if upd.get("status") in ("completed", "failed"):
+                final_by_id[upd["toolCallId"]] = upd
+        assert len(final_by_id) == 4
+
+        read_end = final_by_id[tool_starts[0]["toolCallId"]]
+        assert read_end["status"] == "completed"
+        assert read_end["rawOutput"]["ok"] is True
+        assert "two needle" in read_end["rawOutput"]["output"]
+        assert isinstance(read_end["rawOutput"]["status"], str) and read_end["rawOutput"]["status"]
+
+        search_end = final_by_id[tool_starts[1]["toolCallId"]]
+        assert search_end["status"] == "completed" and search_end["rawOutput"]["ok"] is True
+
+        fail_end = final_by_id[tool_starts[3]["toolCallId"]]
+        assert fail_end["status"] == "failed"
+        assert fail_end["rawOutput"]["ok"] is False
+        assert "boom" in fail_end["rawOutput"]["output"]
+        assert "exit 3" in fail_end["rawOutput"]["status"]
+        peer.close()
+
+        # Replay via session/load preserves kinds, locations, and structured rawOutput.
+        resumed = peers()
+        resumed.initialize()
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(work), "mcpServers": []})
+        r_starts = updates(resumed, "tool_call")
+        r_ends = updates(resumed, "tool_call_update")
+        for upd in (*r_starts, *r_ends):
+            assert_valid_tool_update(upd)
+        assert [t["kind"] for t in r_starts] == ["read", "search", "execute", "execute"]
+        assert r_starts[0]["locations"] == [{"path": str(app.resolve()), "line": 2}]
+        assert r_starts[1]["locations"] == [{"path": str(app.resolve())}]
+        assert "locations" not in r_starts[2]
+        r_fail = next(u for u in r_ends if u["toolCallId"] == r_starts[3]["toolCallId"])
+        assert r_fail["status"] == "failed" and r_fail["rawOutput"]["ok"] is False
+        assert "boom" in r_fail["rawOutput"]["output"] and "exit 3" in r_fail["rawOutput"]["status"]
+    finally:
+        srv.close()
+
+
+def test_snapshot_backed_diff_blocks_for_add_modify_delete_binary_and_replay(peers, tmp_path):
+    work = tmp_path / "proj"
+    work.mkdir()
+    (work / "mod.py").write_text("v1\n")
+    (work / "gone.txt").write_text("bye\n")
+
+    turn1_cmd = (
+        f"{sys.executable} -c '"
+        "from pathlib import Path; "
+        "Path(\"created.py\").write_text(\"hello = 1\\n\"); "
+        "Path(\"mod.py\").write_text(\"v2\\n\"); "
+        "Path(\"gone.txt\").unlink(); "
+        "Path(\"pic.bin\").write_bytes(b\"\\x89PNG\\r\\n\\x1a\\n\\x00\\x01\\x02\")'"
+    )
+    turn2_cmd = f"{sys.executable} -c 'from pathlib import Path; Path(\"mod.py\").write_text(\"v3\\n\")'"
+    srv = FakeResponses([
+        [call("bash", 1, command=turn1_cmd, description="Update files")],
+        [say("Updated four files")],
+        [call("bash", 2, command=turn2_cmd, description="Edit mod")],
+        [say("Updated mod.py")],
+    ])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(work)
+        assert peer.response(peer.prompt(sid, "make edits"))["result"]["stopReason"] == "end_turn"
+        assert peer.response(peer.prompt(sid, "edit one file"))["result"]["stopReason"] == "end_turn"
+
+        all_tools = updates(peer, "tool_call")
+        for upd in all_tools:
+            assert_valid_tool_update(upd)
+        edits = [t for t in all_tools if t["kind"] == "edit"]
+        assert len(edits) == 2
+
+        first = edits[0]
+        assert first["status"] == "completed" and first["title"] == "Edited 4 files"
+        loc_paths = {loc["path"] for loc in first["locations"]}
+        assert loc_paths == {str((work / p).resolve()) for p in ("created.py", "mod.py", "gone.txt", "pic.bin")}
+        diffs = {c["path"]: c for c in first["content"] if c["type"] == "diff"}
+        assert set(diffs) == {str((work / p).resolve()) for p in ("created.py", "mod.py", "gone.txt")}
+        assert diffs[str((work / "created.py").resolve())]["oldText"] is None
+        assert diffs[str((work / "created.py").resolve())]["newText"] == "hello = 1\n"
+        assert diffs[str((work / "mod.py").resolve())]["oldText"] == "v1\n"
+        assert diffs[str((work / "mod.py").resolve())]["newText"] == "v2\n"
+        assert diffs[str((work / "gone.txt").resolve())]["oldText"] == "bye\n"
+        assert diffs[str((work / "gone.txt").resolve())]["newText"] == ""
+        notes = [c["content"]["text"] for c in first["content"] if c["type"] == "content"]
+        assert len(notes) == 1 and "binary" in notes[0] and "pic.bin" in notes[0]
+        assert {row["path"] for row in first["rawOutput"]} == {"created.py", "mod.py", "gone.txt", "pic.bin"}
+
+        second = edits[1]
+        assert second["status"] == "completed" and second["title"] == "Edited mod.py"
+        assert second["content"] == [{"type": "diff", "path": str((work / "mod.py").resolve()),
+                                      "oldText": "v2\n", "newText": "v3\n"}]
+        peer.close()
+
+        # Reload session and verify both turn-end diff blocks replay accurately.
+        resumed = peers()
+        resumed.initialize()
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(work), "mcpServers": []})
+        replayed_edits = [t for t in updates(resumed, "tool_call") if t["kind"] == "edit"]
+        assert len(replayed_edits) == 2
+        for upd in replayed_edits:
+            assert_valid_tool_update(upd)
+        assert replayed_edits[0]["title"] == "Edited 4 files"
+        assert replayed_edits[0]["content"] == first["content"]
+        assert replayed_edits[0]["rawOutput"] == first["rawOutput"]
+        assert replayed_edits[1]["title"] == "Edited mod.py"
+        assert replayed_edits[1]["content"] == second["content"]
+    finally:
+        srv.close()
+
+
+def test_changes_diff_bounds_and_missing_snapshot_degradation(tmp_path):
+    from types import SimpleNamespace
+    from freehand import acp
+    from freehand.snapshots import Snapshots
+
+    work = tmp_path / "work"
+    sdir = tmp_path / "sess"
+    work.mkdir()
+    sdir.mkdir()
+    snaps = Snapshots(sdir, work)
+    c1 = snaps.checkpoint("start")
+    assert c1 is not None
+
+    # Create 22 small files plus 1 oversized file (> 64 KiB).
+    for i in range(22):
+        (work / f"small_{i:02d}.txt").write_text(f"val {i}\n")
+    (work / "huge.txt").write_text("x" * (acp.DIFF_MAX_FILE_BYTES + 100))
+    found = snaps.diff(c1, max_chars=0)
+
+    messages = []
+    ctl = SimpleNamespace(dir=sdir, cwd=work, snaps=snaps, listeners=[])
+    conv = acp.Conversation(ctl, None, messages.append)
+    conv.active = True
+    conv.event({"type": "changes", "files": [*found["files"], {"path": "../escape.txt", "status": "A"}],
+                "commit": c1, "to": found["to"]})
+    assert len(messages) == 1
+    upd = messages[0]["params"]["update"]
+    assert_valid_tool_update(upd)
+    assert upd["kind"] == "edit" and upd["status"] == "completed"
+    diff_items = [c for c in upd["content"] if c["type"] == "diff"]
+    text_items = [c["content"]["text"] for c in upd["content"] if c["type"] == "content"]
+    assert len(diff_items) == acp.DIFF_MAX_FILES
+    assert all("huge.txt" not in c["path"] and "escape.txt" not in c["path"] for c in diff_items)
+    assert all("escape.txt" not in loc["path"] for loc in upd["locations"])
+    assert len(text_items) == 1 and "huge.txt" in text_items[0] and "omitted" in text_items[0]
+
+    # Missing or unreadable snapshot commits must degrade gracefully without failing.
+    messages.clear()
+    conv.event({"type": "changes", "files": [{"path": "small_00.txt", "status": "M", "added": 1, "deleted": 0}],
+                "commit": "deadbeef" * 5, "to": "cafebabe" * 5})
+    assert len(messages) == 1
+    degraded = messages[0]["params"]["update"]
+    assert_valid_tool_update(degraded)
+    assert degraded["kind"] == "edit" and degraded["status"] == "completed"
+    assert [c for c in degraded["content"] if c["type"] == "diff"] == []
+    assert "inline diff unavailable" in degraded["content"][0]["content"]["text"]

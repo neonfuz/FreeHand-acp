@@ -417,3 +417,56 @@ def test_a_file_the_person_already_put_back_is_left_alone(tmp_path):
     (work / "a.txt").write_text("a0\n")
     assert snaps.preview_restore_to(c1) == []
     assert snaps.restore_to(c1, require_end=True) == []
+
+
+def test_file_texts_reads_added_modified_deleted_and_respects_bounds(tmp_path):
+    from freehand.snapshots import SnapshotError
+    work = tmp_path / "work"
+    work.mkdir()
+    (tmp_path / "session").mkdir()
+    snaps = Snapshots(tmp_path / "session", work)
+    with pytest.raises(SnapshotError):
+        snaps.file_texts("HEAD", "HEAD", ["a.txt"])
+    assert not (snaps.git_dir / "HEAD").exists()
+
+    (work / "mod.txt").write_text("before\n")
+    (work / "del.txt").write_text("gone\n")
+    (work / "big.txt").write_text("a" * 50)
+    (work / "badutf8.txt").write_bytes(b"ok\n")
+    c1 = snaps.checkpoint("turn 1")
+    assert c1 is not None
+
+    (work / "mod.txt").write_text("after\n")
+    (work / "del.txt").unlink()
+    (work / "add.txt").write_text("created\n")
+    (work / "bin.dat").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01")
+    (work / "big.txt").write_text("b" * 200)
+    (work / "badutf8.txt").write_bytes(b"\xff\xfe\xfd")
+    (work / "extra1.txt").write_text("1" * 30)
+    (work / "extra2.txt").write_text("2" * 30)
+    diff = snaps.diff(c1, max_chars=0)
+    c2 = diff["to"]
+
+    texts = snaps.file_texts(
+        c1, c2,
+        ["add.txt", "mod.txt", "del.txt", "bin.dat", "big.txt", "badutf8.txt", "missing.txt"],
+        max_file_bytes=100, max_total_bytes=500, max_files=10,
+    )
+    assert texts == {
+        "add.txt": (None, "created\n"),
+        "mod.txt": ("before\n", "after\n"),
+        "del.txt": ("gone\n", ""),
+    }
+
+    # Total byte budget skips files that would push over max_total_bytes while still fitting smaller ones.
+    bounded_total = snaps.file_texts(
+        c1, c2, ["extra1.txt", "extra2.txt", "add.txt"], max_file_bytes=100, max_total_bytes=40, max_files=10,
+    )
+    assert bounded_total == {"extra1.txt": (None, "1" * 30), "add.txt": (None, "created\n")}
+
+    # File count cap stops once max_files diffs have been collected.
+    bounded_count = snaps.file_texts(c1, c2, ["add.txt", "mod.txt", "del.txt"], max_files=2)
+    assert list(bounded_count) == ["add.txt", "mod.txt"]
+
+    with pytest.raises(SnapshotError):
+        snaps.file_texts("deadbeef" * 5, c2, ["add.txt"])

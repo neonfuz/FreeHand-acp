@@ -9,6 +9,7 @@ import os
 import queue
 import re
 import select
+import shlex
 import shutil
 import signal
 import sys
@@ -32,6 +33,22 @@ from freehand.workbench import WorkbenchError
 
 MAX_BYTES = 16 * 1024 * 1024
 DIFF_MAX_CHARS = control.OUTPUT_MAX
+TOOL_LOCATIONS_MAX = 10
+DIFF_MAX_FILES = 20
+DIFF_MAX_FILE_BYTES = 64 * 1024
+DIFF_MAX_TOTAL_BYTES = 256 * 1024
+_SHELL_OP_CHARS = frozenset("();<>|&")
+_BASH_READ_CMDS = frozenset({"cat", "head", "tail", "nl", "wc", "ls", "stat", "file", "tree"})
+_BASH_SEARCH_CMDS = frozenset({"rg", "grep", "egrep", "fgrep", "ag"})
+_GIT_SEARCH_SUBCMDS = frozenset({"status", "diff", "log", "show", "grep", "ls-files"})
+_FIND_DANGEROUS = frozenset({"-exec", "-execdir", "-ok", "-okdir", "-delete",
+                             "-fprint", "-fprint0", "-fprintf", "-fls"})
+_FD_DANGEROUS = frozenset({"-x", "--exec", "-X", "--exec-batch"})
+_SEARCH_VALUE_FLAGS = frozenset({"-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "--after-context",
+                                 "-B", "--before-context", "-C", "--context", "-g", "--glob", "-t", "--type",
+                                 "-T", "--type-not", "--iglob", "--include", "--exclude", "--exclude-dir"})
+_FIND_VALUE_FLAGS = frozenset({"-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex",
+                               "-iregex", "-type", "-maxdepth", "-mindepth", "-size", "-mtime", "-user", "-group"})
 USAGE_KEYS = ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
 LOCAL_COMMANDS: tuple[tuple[str, str, str | None], ...] = (
     ("compact", "Compact conversation context now", None),
@@ -170,6 +187,292 @@ def parse_command(text: str) -> tuple[str, str] | None:
     return token.lower(), (parts[1].strip() if len(parts) > 1 else "")
 
 
+def _parse_simple_bash(command: Any) -> list[str] | None:
+    """Tokenize a single command with no shell operators, command substitution, or newlines."""
+    if not isinstance(command, str) or not command.strip():
+        return None
+    if any(bad in command for bad in ("\n", "\r", "`", "$(", "\x00")):
+        return None
+    lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        tokens = list(lex)
+    except ValueError:
+        return None
+    if not tokens or any(tok and all(ch in _SHELL_OP_CHARS for ch in tok) for tok in tokens):
+        return None
+    return tokens
+
+
+def _is_sed_readonly(args: list[str]) -> bool:
+    quiet = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok in ("-f", "--file") or tok.startswith("--file="):
+            return False
+        if tok in ("-e", "--expression"):
+            i += 2
+            continue
+        if tok.startswith("--expression="):
+            i += 1
+            continue
+        if tok in ("-n", "--quiet", "--silent"):
+            quiet = True
+        elif tok == "-i" or tok.startswith("-i") or tok == "--in-place" or tok.startswith("--in-place="):
+            return False
+        elif tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+            flags = tok[1:]
+            if "i" in flags or "f" in flags:
+                return False
+            if "n" in flags:
+                quiet = True
+            if flags.endswith("e"):
+                i += 1
+        i += 1
+    return quiet
+
+
+def _sed_line(script: str) -> int | None:
+    match = re.fullmatch(r"\s*(\d+)(?:\s*,\s*(?:\d+|\$))?\s*p(?:\s*;\s*\d+\s*q)?\s*", script)
+    if not match:
+        return None
+    num = int(match.group(1))
+    return num if num >= 1 else None
+
+
+def _tail_line(val: str) -> int | None:
+    match = re.fullmatch(r"\+(\d+)", val.strip())
+    if not match:
+        return None
+    num = int(match.group(1))
+    return num if num >= 1 else None
+
+
+def _classify_bash_kind(tokens: list[str]) -> str:
+    cmd = tokens[0]
+    if not cmd or "/" in cmd:
+        return "execute"
+    rest = tokens[1:]
+    if cmd in _BASH_READ_CMDS:
+        return "read"
+    if cmd == "sed":
+        return "read" if _is_sed_readonly(rest) else "execute"
+    if cmd in _BASH_SEARCH_CMDS:
+        if cmd == "rg" and any(t == "--pre" or t.startswith("--pre=") for t in rest):
+            return "execute"
+        return "search"
+    if cmd == "fd":
+        if any(t in _FD_DANGEROUS or t.startswith(("--exec=", "--exec-batch=")) for t in rest):
+            return "execute"
+        return "search"
+    if cmd == "find":
+        return "execute" if any(t in _FIND_DANGEROUS for t in rest) else "search"
+    if cmd == "git":
+        idx = 0
+        while idx < len(rest) and rest[idx] in ("--no-pager", "-P"):
+            idx += 1
+        if idx < len(rest) and rest[idx] in _GIT_SEARCH_SUBCMDS:
+            sub_rest = rest[idx + 1:]
+            if any(t == "--output" or t.startswith("--output=") for t in sub_rest):
+                return "execute"
+            return "search"
+    return "execute"
+
+
+def _resolve_in_workdir(workdir: Path, raw: str, *, require_file: bool) -> Path | None:
+    if not raw or raw in (".", "..") or "\x00" in raw:
+        return None
+    try:
+        candidate = Path(raw)
+        resolved = (candidate if candidate.is_absolute() else workdir / candidate).resolve()
+        resolved.relative_to(workdir)
+    except (OSError, ValueError):
+        return None
+    if resolved == workdir:
+        return None
+    if require_file and not resolved.is_file():
+        return None
+    return resolved
+
+
+def _search_file_args(args: list[str]) -> list[str]:
+    """Positional file arguments to grep/rg/ag/git-grep, skipping the search pattern token."""
+    out: list[str] = []
+    has_pattern = False
+    after_dd = False
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if after_dd:
+            if not has_pattern:
+                has_pattern = True
+            else:
+                out.append(tok)
+        elif tok == "--":
+            after_dd = True
+        elif tok in ("-e", "--regexp", "-f", "--file"):
+            has_pattern = True
+            i += 1
+        elif tok.startswith(("--regexp=", "--file=")):
+            has_pattern = True
+        elif tok in _SEARCH_VALUE_FLAGS:
+            i += 1
+        elif tok.startswith("-") and tok != "-":
+            pass
+        elif not has_pattern:
+            has_pattern = True
+        else:
+            out.append(tok)
+        i += 1
+    return out
+
+
+def _extract_bash_locations(tokens: list[str], cwd: Path | None) -> list[dict[str, Any]]:
+    if cwd is None or len(tokens) < 2:
+        return []
+    try:
+        workdir = Path(cwd).resolve()
+    except OSError:
+        return []
+    cmd, args = tokens[0], tokens[1:]
+    line: int | None = None
+    candidates: list[str] = []
+    if cmd == "sed":
+        has_script = False
+        after_dd = False
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if after_dd:
+                candidates.append(tok)
+            elif tok == "--":
+                after_dd = True
+            elif tok in ("-e", "--expression"):
+                has_script = True
+                if i + 1 < len(args):
+                    line = line or _sed_line(args[i + 1])
+                    i += 1
+            elif tok.startswith("--expression="):
+                has_script = True
+                line = line or _sed_line(tok.split("=", 1)[1])
+            elif tok in ("-f", "--file"):
+                has_script = True
+                i += 1
+            elif tok.startswith("--file="):
+                has_script = True
+            elif tok.startswith("-") and tok != "-":
+                if not tok.startswith("--") and tok.endswith("e") and i + 1 < len(args):
+                    has_script = True
+                    line = line or _sed_line(args[i + 1])
+                    i += 1
+            elif not has_script:
+                has_script = True
+                line = line or _sed_line(tok)
+            else:
+                candidates.append(tok)
+            i += 1
+    elif cmd in ("head", "tail"):
+        after_dd = False
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if after_dd:
+                candidates.append(tok)
+            elif tok == "--":
+                after_dd = True
+            elif tok in ("-n", "-c", "--lines", "--bytes"):
+                if cmd == "tail" and tok in ("-n", "--lines") and i + 1 < len(args):
+                    line = line or _tail_line(args[i + 1])
+                i += 1
+            elif cmd == "tail" and tok.startswith("-n") and len(tok) > 2:
+                line = line or _tail_line(tok[2:])
+            elif cmd == "tail" and tok.startswith("--lines="):
+                line = line or _tail_line(tok.split("=", 1)[1])
+            elif tok.startswith("-") and tok != "-":
+                pass
+            else:
+                candidates.append(tok)
+            i += 1
+    elif cmd in _BASH_SEARCH_CMDS:
+        candidates = _search_file_args(args)
+    elif cmd == "git":
+        idx = 0
+        while idx < len(args) and args[idx] in ("--no-pager", "-P"):
+            idx += 1
+        sub = args[idx] if idx < len(args) else ""
+        sub_args = args[idx + 1:]
+        if sub == "grep":
+            candidates = _search_file_args(sub_args)
+        else:
+            after_dd = False
+            for tok in sub_args:
+                if after_dd:
+                    candidates.append(tok)
+                elif tok == "--":
+                    after_dd = True
+                elif not tok.startswith("-"):
+                    candidates.append(tok)
+    elif cmd == "find":
+        i = 0
+        while i < len(args):
+            tok = args[i]
+            if tok in _FIND_VALUE_FLAGS:
+                i += 1
+            elif not tok.startswith("-"):
+                candidates.append(tok)
+            i += 1
+    else:
+        after_dd = False
+        for tok in args:
+            if after_dd:
+                candidates.append(tok)
+            elif tok == "--":
+                after_dd = True
+            elif not tok.startswith("-"):
+                candidates.append(tok)
+
+    locations: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in candidates:
+        if len(locations) >= TOOL_LOCATIONS_MAX:
+            break
+        item_line = line
+        resolved = _resolve_in_workdir(workdir, raw, require_file=True)
+        if resolved is None:
+            match = re.fullmatch(r"(.+):(\d+)(?::\d+)?", raw)
+            if match:
+                resolved = _resolve_in_workdir(workdir, match.group(1), require_file=True)
+                if resolved is not None and int(match.group(2)) >= 1:
+                    item_line = int(match.group(2))
+        if resolved is None:
+            continue
+        path_str = str(resolved)
+        if path_str in seen:
+            continue
+        seen.add(path_str)
+        loc: dict[str, Any] = {"path": path_str}
+        if item_line is not None:
+            loc["line"] = item_line
+        locations.append(loc)
+    return locations
+
+
+def _inspect_bash(command: Any, cwd: Path | None) -> tuple[str, list[dict[str, Any]]]:
+    tokens = _parse_simple_bash(command)
+    if tokens is None:
+        return "execute", []
+    return _classify_bash_kind(tokens), _extract_bash_locations(tokens, cwd)
+
+
+def _format_omitted(items: list[str], limit: int = 10) -> str:
+    shown = ", ".join(items[:limit])
+    return f"{shown} and {len(items) - limit} more" if len(items) > limit else shown
+
+
 def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
     if not isinstance(blocks, list) or not blocks:
         raise RpcError(-32602, "prompt must be a nonempty list of content blocks.")
@@ -249,13 +552,108 @@ class Conversation:
         self.output = ""
         args = event.get("args") or {}
         name = event.get("name", "tool")
+        kind = "other"
+        locations: list[dict[str, Any]] = []
+        if name == "bash":
+            command = args.get("command") if isinstance(args, dict) else None
+            kind, locations = _inspect_bash(command, getattr(self.ctl, "cwd", None))
+        extra = {"locations": locations} if locations else {}
         self.update(sessionUpdate="tool_call", toolCallId=self.tool, title=str(args.get("description") or name),
-                    kind="execute" if name == "bash" else "other", status="in_progress", rawInput=args)
+                    kind=kind, status="in_progress", rawInput=args, **extra)
 
-    def tool_update(self, text: str, status: str) -> None:
+    def tool_update(self, text: str, status: str, *, raw_output: dict[str, Any] | None = None) -> None:
         if self.tool:
+            extra = {"rawOutput": raw_output} if raw_output is not None else {}
             self.update(sessionUpdate="tool_call_update", toolCallId=self.tool, status=status,
-                        content=[{"type": "content", "content": {"type": "text", "text": text}}])
+                        content=[{"type": "content", "content": {"type": "text", "text": text}}], **extra)
+
+    def emit_changes(self, event: dict[str, Any]) -> None:
+        raw_files = event.get("files")
+        if not isinstance(raw_files, list) or not raw_files:
+            return
+        stats: list[dict[str, Any]] = []
+        for item in raw_files:
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"]:
+                continue
+            stats.append({"path": item["path"], "status": str(item.get("status") or "M"),
+                          "binary": bool(item.get("binary")), "added": int(item.get("added") or 0),
+                          "deleted": int(item.get("deleted") or 0)})
+        if not stats:
+            return
+        cwd = getattr(self.ctl, "cwd", None)
+        if cwd is None:
+            return
+        try:
+            workdir = Path(cwd).resolve()
+        except OSError:
+            return
+        abs_paths: dict[str, Path] = {}
+        locations: list[dict[str, Any]] = []
+        seen_locs: set[str] = set()
+        for entry in stats:
+            resolved = _resolve_in_workdir(workdir, entry["path"], require_file=False)
+            if resolved is None:
+                continue
+            abs_paths[entry["path"]] = resolved
+            path_str = str(resolved)
+            if path_str not in seen_locs and len(locations) < DIFF_MAX_FILES:
+                seen_locs.add(path_str)
+                locations.append({"path": path_str})
+        if not abs_paths:
+            return
+        commit, to = event.get("commit"), event.get("to")
+        snaps = getattr(self.ctl, "snaps", None)
+        texts: dict[str, tuple[str | None, str]] = {}
+        snapshot_unavailable = False
+        text_paths = [f["path"] for f in stats if not f["binary"] and f["path"] in abs_paths]
+        if text_paths:
+            if (snaps is None or getattr(snaps, "disabled", None)
+                    or not isinstance(commit, str) or not commit or not isinstance(to, str) or not to):
+                snapshot_unavailable = True
+            else:
+                try:
+                    texts = snaps.file_texts(commit, to, text_paths, max_file_bytes=DIFF_MAX_FILE_BYTES,
+                                             max_total_bytes=DIFF_MAX_TOTAL_BYTES, max_files=DIFF_MAX_FILES)
+                except (SnapshotError, OSError):
+                    snapshot_unavailable = True
+
+        content_items: list[dict[str, Any]] = []
+        binary_files: list[str] = []
+        omitted_files: list[str] = []
+        for entry in stats:
+            rel = entry["path"]
+            if rel not in abs_paths:
+                continue
+            if rel in texts:
+                old_text, new_text = texts[rel]
+                content_items.append({"type": "diff", "path": str(abs_paths[rel]),
+                                      "oldText": old_text, "newText": new_text})
+            elif entry["binary"]:
+                binary_files.append(f"{entry['status']} {rel}")
+            else:
+                omitted_files.append(f"{entry['status']} {rel}")
+
+        notes: list[str] = []
+        if binary_files:
+            n = len(binary_files)
+            notes.append(f"{n} binary file{'s' if n != 1 else ''} omitted: {_format_omitted(binary_files)}")
+        if omitted_files:
+            n = len(omitted_files)
+            reason = ("inline diff unavailable" if snapshot_unavailable
+                      else "omitted from inline diff due to size/count limits or non-UTF-8 content")
+            notes.append(f"{n} file{'s' if n != 1 else ''} {reason}: {_format_omitted(omitted_files)}")
+        if notes:
+            content_items.append({"type": "content", "content": {"type": "text", "text": "\n".join(notes)}})
+
+        visible = [f for f in stats if f["path"] in abs_paths]
+        title = f"Edited {visible[0]['path']}" if len(visible) == 1 else f"Edited {len(visible)} files"
+        extra: dict[str, Any] = {"rawOutput": visible}
+        if locations:
+            extra["locations"] = locations
+        if content_items:
+            extra["content"] = content_items
+        self.update(sessionUpdate="tool_call", toolCallId=uuid.uuid4().hex, title=title,
+                    kind="edit", status="completed", **extra)
 
     def _meta_usage(self) -> dict[str, int]:
         agent = getattr(self.ctl, "agent", None)
@@ -667,8 +1065,14 @@ class Conversation:
                 self.output = (self.output + event.get("delta", ""))[:control.OUTPUT_MAX]
                 self.tool_update(self.output, "in_progress")
             elif kind == "tool_end":
-                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
+                output = str(event.get("output", ""))
+                ok = bool(event.get("ok"))
+                status = str(event.get("status") or "")
+                self.tool_update(output, "completed" if ok else "failed",
+                                 raw_output={"output": output, "ok": ok, "status": status})
                 self.tool = None
+            elif kind == "changes":
+                self.emit_changes(event)
             elif kind == "turn_end":
                 self.status = event["status"]
                 self.summary = str(event.get("summary") or "")
@@ -729,7 +1133,9 @@ class Conversation:
                     if not self.cancel_done.is_set():
                         continue
                     if self.tool:
-                        self.tool_update(self.output, "failed")
+                        fail_status = "cancelled" if self.cancelled else "failed"
+                        self.tool_update(self.output, "failed",
+                                         raw_output={"output": self.output, "ok": False, "status": fail_status})
                         self.tool = None
                     if self.switched:
                         self.switched = False
@@ -943,8 +1349,14 @@ class Conversation:
                                                                             "data": base64.b64encode(data).decode()})
             elif kind == "tool":
                 self.start_tool(event)
-                self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
+                output = str(event.get("output", ""))
+                ok = bool(event.get("ok"))
+                status = str(event.get("status") or "")
+                self.tool_update(output, "completed" if ok else "failed",
+                                 raw_output={"output": output, "ok": ok, "status": status})
                 self.tool = None
+            elif kind == "changes":
+                self.emit_changes(event)
             elif kind == "compaction":
                 note = safe_compaction_note(event)
                 if note:

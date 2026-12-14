@@ -19,11 +19,16 @@ from fakes import FakeResponses, call, say
 class DemoClient(Client):
     def __init__(self):
         self.updates = []
+        self.available_commands = []
+        self.commands = asyncio.Event()
         self.started = asyncio.Event()
         self.replayed = asyncio.Event()
 
     async def session_update(self, session_id, update, **kwargs):
         self.updates.append(update)
+        if update.session_update == "available_commands_update":
+            self.available_commands = list(update.available_commands)
+            self.commands.set()
         if update.session_update == "tool_call_update":
             if any(getattr(getattr(item, "content", None), "text", "") == "SDK-running"
                    for item in (update.content or [])):
@@ -50,6 +55,10 @@ async def check(root: Path):
             assert hello.protocol_version == 1 and hello.agent_capabilities.load_session
             opened = await agent.new_session(cwd=str(work), mcp_servers=[])
             sid = opened.session_id
+            await asyncio.wait_for(client.commands.wait(), 5)
+            expected = {"compact", "undo", "diff", "status", "usage", "rename", "skills", "mcp", "help",
+                        "init", "review"}
+            assert expected <= {c.name for c in client.available_commands}
             reply = await agent.prompt(session_id=sid, prompt=[text_block("Say hello")])
             assert reply.stop_reason == "end_turn"
             pending = asyncio.create_task(agent.prompt(session_id=sid, prompt=[text_block("Run a long command")]))
@@ -62,6 +71,8 @@ async def check(root: Path):
             await agent.initialize(protocol_version=PROTOCOL_VERSION)
             await agent.load_session(cwd=str(work), session_id=sid, mcp_servers=[])
             await asyncio.wait_for(client.replayed.wait(), 5)
+            await asyncio.wait_for(client.commands.wait(), 5)
+            assert expected <= {c.name for c in client.available_commands}
             reply = await agent.prompt(session_id=sid, prompt=[text_block("Continue")])
             assert reply.stop_reason == "end_turn"
         print("ACP SDK 0.8.1: initialize, new, text, tool updates, actual cancellation, load and continue passed.")

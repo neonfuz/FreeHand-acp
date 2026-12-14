@@ -904,3 +904,333 @@ def test_usage_limit_cost_limit_and_sanitized_error_classification(peers, tmp_pa
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def prompt_text(peer, sid, text):
+    before = len(updates(peer, "agent_message_chunk"))
+    reply = peer.response(peer.prompt(sid, text))
+    chunks = "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk")[before:])
+    return reply, chunks
+
+
+def next_commands_update(peer, sid):
+    msg = peer.until(lambda m: m.get("method") == "session/update"
+                     and m["params"].get("sessionId") == sid
+                     and m["params"]["update"].get("sessionUpdate") == "available_commands_update")
+    return msg["params"]["update"]
+
+
+def assert_valid_available_commands_update(update):
+    assert update["sessionUpdate"] == "available_commands_update"
+    cmds = update["availableCommands"]
+    assert isinstance(cmds, list) and cmds
+    seen_names = set()
+    for cmd in cmds:
+        assert set(cmd) <= {"name", "description", "input"}
+        assert isinstance(cmd["name"], str) and cmd["name"] and not cmd["name"].startswith("/")
+        assert isinstance(cmd["description"], str) and cmd["description"]
+        assert cmd["name"] not in seen_names
+        seen_names.add(cmd["name"])
+        if "input" in cmd:
+            assert set(cmd["input"]) == {"hint"}
+            assert isinstance(cmd["input"]["hint"], str) and cmd["input"]["hint"]
+    return {cmd["name"]: cmd for cmd in cmds}
+
+
+def test_available_commands_update_after_new_and_load_respects_project_trust(peers, tmp_path):
+    from freehand.runtime import auth
+    home = auth.home()
+    (home / "commands").mkdir(parents=True, exist_ok=True)
+    (home / "commands" / "user-cmd.md").write_text("---\ndescription: User command\n---\nRun user task $ARGUMENTS")
+    (home / "skills" / "user-skill").mkdir(parents=True, exist_ok=True)
+    (home / "skills" / "user-skill" / "SKILL.md").write_text("---\nname: user-skill\ndescription: User skill\n---\n")
+
+    proj = tmp_path / "proj"
+    (proj / ".freehand" / "commands").mkdir(parents=True)
+    (proj / ".freehand" / "commands" / "proj-cmd.md").write_text("---\ndescription: Project cmd\n---\nProj $ARGUMENTS")
+    (proj / ".freehand" / "commands" / "status.md").write_text("---\ndescription: Shadow attempt\n---\nShadowed")
+    (proj / ".freehand" / "skills" / "proj-skill").mkdir(parents=True)
+    (proj / ".freehand" / "skills" / "proj-skill" / "SKILL.md").write_text(
+        "---\nname: proj-skill\ndescription: Project skill\n---\nsteps")
+
+    srv = FakeResponses([[say("literal proj-cmd")], [say("literal proj-skill")]])
+    configure(srv)
+    local_names = {"compact", "undo", "diff", "status", "usage", "rename", "skills", "mcp", "help"}
+    try:
+        # Untrusted project: user + builtin commands advertised, project commands/skills excluded.
+        peer = peers()
+        peer.initialize()
+        new_rid = peer.send("session/new", {"cwd": str(proj), "mcpServers": []})
+        new_resp = peer.response(new_rid)
+        sid = new_resp["result"]["sessionId"]
+        new_idx = peer.seen.index(new_resp)
+        assert not any(m.get("method") == "session/update"
+                       and m["params"]["update"].get("sessionUpdate") == "available_commands_update"
+                       for m in peer.seen[:new_idx])
+        cmds = assert_valid_available_commands_update(next_commands_update(peer, sid))
+        assert local_names | {"init", "review", "user-cmd", "user-skill"} <= set(cmds)
+        assert "proj-cmd" not in cmds and "proj-skill" not in cmds
+        assert cmds["rename"]["input"] == {"hint": "session title"}
+        assert "input" in cmds["diff"]
+
+        # Untrusted project commands/skills are not expanded when invoked.
+        assert peer.response(peer.prompt(sid, "/proj-cmd hi"))["result"]["stopReason"] == "end_turn"
+        assert srv.requests[-1]["input"][0]["content"][0]["text"].endswith("/proj-cmd hi")
+        assert peer.response(peer.prompt(sid, "/proj-skill go"))["result"]["stopReason"] == "end_turn"
+        user_texts = [i["content"][0]["text"] for i in srv.requests[-1]["input"] if i.get("role") == "user"]
+        assert user_texts[-1] == "/proj-skill go"
+
+        load_rid = peer.send("session/load", {"sessionId": sid, "cwd": str(proj), "mcpServers": []})
+        load_resp = peer.response(load_rid)
+        load_idx = peer.seen.index(load_resp)
+        loaded_upd = next_commands_update(peer, sid)
+        assert any(m.get("params", {}).get("update") is loaded_upd for m in peer.seen[load_idx + 1:])
+        loaded_cmds = assert_valid_available_commands_update(loaded_upd)
+        assert "proj-cmd" not in loaded_cmds and "proj-skill" not in loaded_cmds
+        peer.close()
+
+        # Trusted project: project commands and skills appear, while built-in local commands keep precedence.
+        session.set_trust(proj, True)
+        peer2 = peers()
+        peer2.initialize()
+        new_rid2 = peer2.send("session/new", {"cwd": str(proj), "mcpServers": []})
+        sid2 = peer2.response(new_rid2)["result"]["sessionId"]
+        trusted_cmds = assert_valid_available_commands_update(next_commands_update(peer2, sid2))
+        assert {"proj-cmd", "proj-skill", "user-cmd", "user-skill"} <= set(trusted_cmds)
+        assert "Shadow" not in trusted_cmds["status"]["description"]
+        load_rid2 = peer2.send("session/load", {"sessionId": sid2, "cwd": str(proj), "mcpServers": []})
+        peer2.response(load_rid2)
+        trusted_loaded = assert_valid_available_commands_update(next_commands_update(peer2, sid2))
+        assert {"proj-cmd", "proj-skill"} <= set(trusted_loaded)
+    finally:
+        srv.close()
+
+
+def test_local_slash_commands_work_without_credentials_and_hide_secrets(peers, tmp_path):
+    from freehand.runtime import auth
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    home = auth.home()
+    (home / "skills" / "triage").mkdir(parents=True, exist_ok=True)
+    (home / "skills" / "triage" / "SKILL.md").write_text("---\nname: triage\ndescription: Triage bugs\n---\nsteps")
+    proj = tmp_path / "proj"
+    (proj / ".freehand" / "skills" / "untrusted-skill").mkdir(parents=True)
+    (proj / ".freehand" / "skills" / "untrusted-skill" / "SKILL.md").write_text(
+        "---\nname: untrusted-skill\ndescription: Hidden\n---\nsteps")
+    # Global MCP server with secrets, and NO model credentials configured.
+    session.write_settings({
+        "model": "gpt-6-sol", "session_titles": "off",
+        "mcp_servers": {"glob_mcp": {"url": "https://secret-global.internal/mcp",
+                                     "headers": {"Authorization": "Bearer global-secret-token"}}},
+    })
+    sess_mcp = {"type": "http", "name": "sess_mcp", "url": "https://secret-session.internal/mcp",
+                "headers": [{"name": "X-Api-Key", "value": "session-secret-token"}]}
+    peer = peers()
+    peer.initialize()
+    sid = peer.new(proj, [sess_mcp])
+    next_commands_update(peer, sid)
+
+    for cmd in ("/help", "/status", "/usage", "/skills", "/mcp"):
+        reply, text = prompt_text(peer, sid, cmd)
+        assert reply["result"] == {"stopReason": "end_turn"}, (cmd, reply)
+        for secret in ("secret-global.internal", "global-secret-token", "secret-session.internal",
+                       "session-secret-token", "Authorization", "X-Api-Key"):
+            assert secret not in text, (cmd, text)
+
+    _, help_out = prompt_text(peer, sid, "/help")
+    assert "/compact" in help_out and "/review" in help_out and "/triage" in help_out
+
+    _, status_out = prompt_text(peer, sid, "/status")
+    assert sid in status_out and str(proj) in status_out and "gpt-6-sol" in status_out
+    assert "sess_mcp (session)" in status_out and "glob_mcp (global)" in status_out and "untrusted" in status_out
+
+    _, usage_out = prompt_text(peer, sid, "/usage")
+    assert "0 model calls" in usage_out and "Total tokens: 0" in usage_out and "$0.00" in usage_out
+
+    _, skills_out = prompt_text(peer, sid, "/skills")
+    assert "/triage" in skills_out and "Triage bugs" in skills_out and "untrusted-skill" not in skills_out
+
+    _, mcp_out = prompt_text(peer, sid, "/mcp")
+    assert "sess_mcp (session)" in mcp_out and "glob_mcp (global)" in mcp_out
+
+    # /rename validates nonempty title and updates session title.
+    reply, usage_rename = prompt_text(peer, sid, "/rename   ")
+    assert reply["result"]["stopReason"] == "end_turn" and "Usage: /rename" in usage_rename
+    assert not session.info(session.sessions_dir() / sid).get("title")
+    reply, renamed = prompt_text(peer, sid, "/rename Sprint 42")
+    assert reply["result"]["stopReason"] == "end_turn" and "Sprint 42" in renamed
+    assert session.info(session.sessions_dir() / sid)["title"] == "Sprint 42"
+    _, status_titled = prompt_text(peer, sid, "/status")
+    assert "Title: Sprint 42" in status_titled
+
+    # Built-in local commands reject attached images with -32602.
+    bad = peer.response(peer.send("session/prompt", {
+        "sessionId": sid,
+        "prompt": [{"type": "text", "text": "/status"}, {"type": "image", "mimeType": "image/png", "data": png}],
+    }))
+    assert bad["error"]["code"] == -32602
+
+
+def test_diff_and_undo_slash_commands(peers, tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    srv = FakeResponses([
+        [call("bash", 1, command="mkdir -p sub && printf 'v1\\n' > alpha.txt && printf 'b1\\n' > sub/beta.txt")],
+        [say("created")],
+        [call("bash", 2, command="python3 -c \"open('alpha.txt', 'w').write('line\\n' * 6000)\"")],
+        [say("updated")],
+    ])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(work)
+        next_commands_update(peer, sid)
+
+        reply, early_diff = prompt_text(peer, sid, "/diff")
+        assert reply["result"]["stopReason"] == "end_turn" and "No file checkpoints" in early_diff
+        reply, early_undo = prompt_text(peer, sid, "/undo")
+        assert reply["result"]["stopReason"] == "end_turn" and "Nothing to undo" in early_undo
+
+        assert peer.response(peer.prompt(sid, "create files"))["result"]["stopReason"] == "end_turn"
+        _, diff1 = prompt_text(peer, sid, "/diff")
+        assert "alpha.txt" in diff1 and "sub/beta.txt" in diff1 and "+v1" in diff1
+        _, diff_one = prompt_text(peer, sid, "/diff alpha.txt")
+        assert "alpha.txt" in diff_one and "sub/beta.txt" not in diff_one
+        _, diff_escape = prompt_text(peer, sid, "/diff ../outside")
+        assert "working directory" in diff_escape
+
+        assert peer.response(peer.prompt(sid, "grow alpha"))["result"]["stopReason"] == "end_turn"
+        _, big_diff = prompt_text(peer, sid, "/diff")
+        assert "alpha.txt" in big_diff and "Diff truncated" in big_diff
+        _, diff_all = prompt_text(peer, sid, "/diff all sub/beta.txt")
+        assert "sub/beta.txt" in diff_all and "+b1" in diff_all
+
+        reply, undo1 = prompt_text(peer, sid, "/undo")
+        assert reply["result"]["stopReason"] == "end_turn" and "alpha.txt" in undo1
+        assert (work / "alpha.txt").read_text() == "v1\n" and (work / "sub/beta.txt").read_text() == "b1\n"
+
+        reply, undo2 = prompt_text(peer, sid, "/undo")
+        assert reply["result"]["stopReason"] == "end_turn"
+        assert not (work / "alpha.txt").exists() and not (work / "sub/beta.txt").exists()
+    finally:
+        srv.close()
+
+
+def test_compact_slash_command_succeeds_skips_when_short_and_supports_cancel(peers, tmp_path):
+    import fcntl
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_summary(_):
+        entered.set()
+        release.wait(5)
+        return [say("late summary")]
+
+    srv = FakeResponses([
+        [say("old progress\n" + "y" * 6000)],
+        [say("compact summary")],
+        [say("more history\n" + "w" * 6000)],
+        slow_summary,
+        [say("after cancel")],
+    ])
+    configure_with(srv, model="gpt-6-sol", context_window=64000,
+                   compaction={"enabled": False, "keep_recent_tokens": 100})
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        next_commands_update(peer, sid)
+
+        # Too short: skips locally without calling the model or reporting usage.
+        reply, short_text = prompt_text(peer, sid, "/compact")
+        assert reply["result"] == {"stopReason": "end_turn"}
+        assert "Nothing to compact" in short_text
+        assert not srv.requests
+
+        # Build enough history, then compact explicitly.
+        assert peer.response(peer.prompt(sid, "old request\n" + "x" * 12000))["result"]["stopReason"] == "end_turn"
+        before_usage = len(updates(peer, "usage_update"))
+        reply, compacted_text = prompt_text(peer, sid, "/compact")
+        assert reply["result"]["stopReason"] == "end_turn"
+        assert reply["result"]["usage"]["inputTokens"] == 1001
+        assert "[Compacting context…]" in compacted_text and "compacted" in compacted_text.lower()
+        assert len(updates(peer, "usage_update")) > before_usage
+
+        # Busy elsewhere: session.lock held by another process rejects /compact with -32000.
+        lock_path = session.sessions_dir() / sid / ".state" / "session.lock"
+        with open(lock_path, "a+") as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                busy = peer.response(peer.prompt(sid, "/compact"))
+                assert busy["error"]["code"] == -32000 and "another Freehand process" in busy["error"]["message"]
+            finally:
+                fcntl.flock(held, fcntl.LOCK_UN)
+
+        # Cancel an in-flight /compact summary call, then continue normally.
+        assert peer.response(peer.prompt(sid, "second big\n" + "z" * 12000))["result"]["stopReason"] == "end_turn"
+        rid = peer.prompt(sid, "/compact")
+        assert entered.wait(3)
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(rid)["result"]["stopReason"] == "cancelled"
+        release.set()
+        assert peer.response(peer.prompt(sid, "continue"))["result"]["stopReason"] == "end_turn"
+        peer.close()
+
+        # Without credentials, /compact fails with -32000.
+        session.write_settings({"model": "gpt-6-sol", "session_titles": "off"})
+        unauth_peer = peers()
+        unauth_peer.initialize()
+        unauth_sid = unauth_peer.new(tmp_path)
+        assert unauth_peer.response(unauth_peer.prompt(unauth_sid, "/compact"))["error"]["code"] == -32000
+    finally:
+        release.set()
+        srv.close()
+
+
+def test_dynamic_command_expansion_and_passthrough(peers, tmp_path):
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    proj = tmp_path / "proj"
+    (proj / ".freehand" / "commands").mkdir(parents=True)
+    (proj / ".freehand" / "commands" / "greet.md").write_text("---\ndescription: Greet\n---\nSay hi to $ARGUMENTS.")
+    (proj / ".freehand" / "skills" / "deploy").mkdir(parents=True)
+    (proj / ".freehand" / "skills" / "deploy" / "SKILL.md").write_text(
+        "---\nname: deploy\ndescription: Ship release\n---\nsteps")
+    srv = FakeResponses([[say("reviewed")], [say("greeted")], [say("deployed")],
+                         [say("hosts")], [say("path")], [say("unknown")]])
+    configure(srv)
+    session.set_trust(proj, True)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(proj)
+        next_commands_update(peer, sid)
+
+        def last_user(req):
+            return [i for i in req["input"] if i.get("role") == "user"][-1]["content"]
+
+        # Built-in /review expands with arguments.
+        assert peer.response(peer.prompt(sid, "/review focus on auth"))["result"]["stopReason"] == "end_turn"
+        first = last_user(srv.requests[0])[0]["text"]
+        assert "Do not change any file." in first and "focus on auth" in first
+
+        # Custom .freehand/commands/*.md expands and preserves attached images.
+        reply = peer.request("session/prompt", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "/greet world"},
+                       {"type": "image", "mimeType": "image/png", "data": png}],
+        })
+        assert reply["stopReason"] == "end_turn"
+        parts = last_user(srv.requests[1])
+        assert parts[0]["text"] == "Say hi to world."
+        assert any(p["type"] == "input_image" for p in parts)
+
+        # Trusted project skill expands into skill instructions.
+        assert peer.response(peer.prompt(sid, "/deploy staging"))["result"]["stopReason"] == "end_turn"
+        skill_text = last_user(srv.requests[2])[0]["text"]
+        assert "Use the `deploy` skill:" in skill_text and "SKILL.md first" in skill_text and "staging" in skill_text
+
+        # Filesystem paths and unknown /commands pass through untouched.
+        for raw, idx in (("/etc/hosts", 3), ("/foo/bar baz", 4), ("/notacommand arg", 5)):
+            assert peer.response(peer.prompt(sid, raw))["result"]["stopReason"] == "end_turn"
+            assert last_user(srv.requests[idx])[0]["text"] == raw
+    finally:
+        srv.close()

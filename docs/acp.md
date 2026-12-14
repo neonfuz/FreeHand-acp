@@ -81,7 +81,8 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 
 ## Supported protocol surface
 
-- `initialize`: negotiates protocol version 1 and declares only implemented capabilities.
+- `initialize`: negotiates protocol version 1 and declares only implemented capabilities, including
+  `sessionCapabilities` (`fork`, `resume`, `close`).
 - `session/new`: creates a normal Freehand session in an existing absolute `cwd`, then emits an
   `available_commands_update` notification listing the session's slash commands and skills.
 - `session/prompt`: handles built-in slash commands, expands dynamic commands and skills, or starts a model turn that
@@ -93,10 +94,27 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
 - `session/load`: uses an exact Freehand session ID, replays saved messages, tools and compaction notices, emits a
   `usage_update` when prior usage exists, binds the client's current MCP servers, and emits an
-  `available_commands_update` after the `session/load` response. The supplied `cwd` must match the saved working
-  directory. History is replayed, not re-executed.
+  `available_commands_update` and (when the session has a title) `session_info_update` after the `session/load`
+  response. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
+- `session/resume`: attaches to an existing session without replaying history (`mcpServers` is optional and defaults to
+  `[]`). It enforces the same `sessionId`, `cwd`, locking and MCP refresh rules as `session/load`, then emits
+  `available_commands_update`, `usage_update` (if prior usage exists) and `session_info_update` (if titled) after the
+  response.
+- `session/fork`: forks an existing idle session into a new session ID without replaying history (`mcpServers` is
+  optional and defaults to `[]`). The parent session stays untouched and its live MCP broker is never shared; the fork
+  binds fresh client MCP servers and refreshes the model-visible MCP list when prior history exists. Supplying a
+  different `cwd` (such as a new Git worktree) updates the fork's `workdir` and applies Freehand's project-trust
+  decision for that directory without auto-trusting it, and skips copying the parent's file snapshots so `/diff` and
+  `/undo` never reference the old directory. After the response, Freehand emits `available_commands_update`,
+  `usage_update` (if prior usage exists) and `session_info_update`.
+- `session/close`: cancels any running prompt on an open session, stops its session MCP broker and watcher, frees its
+  slot in the per-process session limit, and returns `{}`. The saved session stays on disk and can be loaded or resumed
+  later.
 - `session/set_config_option` and the older `session/set_model`: switch the saved connection, model, reasoning effort
   or automatic compaction (below).
+- `session_info_update`: emitted as a `session/update` notification with `title` and ISO-8601 UTC `updatedAt` when
+  background automatic titling finishes, when `/rename <title>` succeeds, and after `session/load`, `session/resume`
+  and `session/fork` when the session has a title.
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
@@ -107,16 +125,16 @@ Different sessions can run concurrently in one process. A second prompt in an al
 silently turned into a steering message. One ACP process owns each session's client MCP binding at a time. Closing
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
 
-There is no session-list/fork API, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
+There is no `session/list` API yet, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
 permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client must retain the
-returned ID to load a session; `freehand sessions --all` also lists the locally saved IDs.
+returned ID to load, resume or fork a session; `freehand sessions --all` also lists the locally saved IDs.
 
 ## Session configuration and model selection
 
-`session/new` and `session/load` return the session's configuration options in `configOptions` (current ACP) alongside
-`models` (the unstable models API that ACP has since removed, kept for older clients). The model list is the one
-`/model` offers: the connection's saved list, otherwise the provider's model list. The session's current model is
-always included, so if the provider lists no models, that model is the only choice.
+`session/new`, `session/load`, `session/resume` and `session/fork` return the session's configuration options in
+`configOptions` (current ACP) alongside `models` (the unstable models API that ACP has since removed, kept for older
+clients). The model list is the one `/model` offers: the connection's saved list, otherwise the provider's model list.
+The session's current model is always included, so if the provider lists no models, that model is the only choice.
 
 ```json
 {"sessionId": "…",
@@ -166,9 +184,10 @@ notification reports the options that were actually applied.
 
 ## Slash commands and dynamic skills
 
-Right after responding to `session/new` and `session/load`, Freehand sends a `session/update` notification with
-`sessionUpdate: "available_commands_update"` and `availableCommands` so clients can populate a `/` command menu.
-Sending the update after the `session/new` response guarantees the client already knows `sessionId`.
+Right after responding to `session/new`, `session/load`, `session/resume` and `session/fork`, Freehand sends a
+`session/update` notification with `sessionUpdate: "available_commands_update"` and `availableCommands` so clients can
+populate a `/` command menu. Sending the update after the `session/new` and `session/fork` responses guarantees the
+client already knows `sessionId`.
 
 Built-in local commands execute inside `session/prompt`, stream their output via `agent_message_chunk`, and resolve
 with `stopReason: "end_turn"`:
@@ -181,7 +200,7 @@ with `stopReason: "end_turn"`:
 - `/status`: show session ID, title, directory, model, reasoning effort, context usage, cost, project trust and MCP
   server names.
 - `/usage`: show session model/tool calls, token breakdown (input, cached, cache write, output, reasoning) and cost.
-- `/rename <title>`: set the session's title.
+- `/rename <title>`: set the session's title and emit a `session_info_update` notification.
 - `/skills`: list available skills for this session.
 - `/mcp`: list configured global and session MCP servers by name and source only (never credentials, headers,
   environment values or private URLs).
@@ -200,10 +219,10 @@ Project-local commands and skills are advertised and expanded only when the sess
 ## Usage, compaction and errors
 
 - **Context window and cost (`usage_update`)**: after each model response during a turn, after compaction or a
-  transcript edit (using the post-edit token estimate), and on `session/load` when the session has prior usage,
-  Freehand emits a `session/update` with `sessionUpdate: "usage_update"`, `used` (tokens currently in context), `size`
-  (configured `context_window`, or `0` when unknown), and `cost: {"amount": ..., "currency": "USD"}` when session cost
-  is known and tracked.
+  transcript edit (using the post-edit token estimate), and on `session/load`, `session/resume` and `session/fork` when
+  the session has prior usage, Freehand emits a `session/update` with `sessionUpdate: "usage_update"`, `used` (tokens
+  currently in context), `size` (configured `context_window`, or `0` when unknown), and
+  `cost: {"amount": ..., "currency": "USD"}` when session cost is known and tracked.
 - **Per-turn `usage` in `session/prompt`**: when a prompt consumes tokens, the response includes `"usage"` with the
   turn's deltas (`inputTokens`, `outputTokens`, `totalTokens`, plus optional `cachedReadTokens`, `cachedWriteTokens`
   and `thoughtTokens` when nonzero). Prompts cancelled before a model response completes omit `"usage"`.

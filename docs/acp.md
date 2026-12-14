@@ -82,8 +82,13 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 ## Supported protocol surface
 
 - `initialize`: negotiates protocol version 1 and declares only implemented capabilities, including
-  `sessionCapabilities` (`fork`, `resume`, `close`) and `_meta.steering` (on both `agentCapabilities._meta` and the
-  top-level response `_meta`).
+  `sessionCapabilities` (`list`, `fork`, `resume`, `close`) and `_meta.steering` (on both `agentCapabilities._meta`
+  and the top-level response `_meta`).
+- `session/list`: discovers locally saved Freehand sessions (including sessions created in the CLI or browser
+  interface), newest first, with `sessionId`, resolved absolute `cwd`, ISO-8601 UTC `updatedAt`, and `title` when
+  available. Accepts an optional absolute `cwd` filter (matched by resolved directory) and an opaque `cursor` for
+  pagination (50 sessions per page; returns `nextCursor` when more remain). Archived, symlinked and corrupt session
+  directories are skipped; credentials, tokens, headers and private URLs are never returned.
 - `session/new`: creates a normal Freehand session in an existing absolute `cwd`, then emits an
   `available_commands_update` notification listing the session's slash commands and skills.
 - `session/prompt`: handles built-in slash commands, expands dynamic commands and skills, or starts a model turn that
@@ -131,9 +136,9 @@ rejected with `-32000`, never silently turned into a steering message; clients t
 queuing use `_session/steering`. One ACP process owns each session's client MCP binding at a time. Closing
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
 
-There is no `session/list` API yet, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
-permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client must retain the
-returned ID to load, resume or fork a session; `freehand sessions --all` also lists the locally saved IDs.
+There is no remote transport, v2 preview, client filesystem/terminal delegation, or ACP permission-request mechanism.
+Commands run locally via Freehand's existing bash tool. Clients can discover saved sessions via `session/list` (or
+retain returned IDs directly); `freehand sessions --all` also lists locally saved IDs in a terminal.
 
 ## Session configuration and model selection
 
@@ -379,8 +384,8 @@ For an independent check with the official Python SDK (optional, pinned, not a p
 uv run --no-sync --with agent-client-protocol==0.8.1 python tests/acp_sdk_smoke.py
 ```
 
-This exercises initialization, a prompt, tool updates, actual long-command cancellation, process restart, history
-load and another prompt. It does not skip cancellation and is not ACP certification.
+This exercises initialization, session listing, a prompt, tool updates, actual long-command cancellation, process
+restart, history load, resume, fork and another prompt. It does not skip cancellation and is not ACP certification.
 
 The initial implementation was verified locally on macOS with these tests and the SDK check. **Interactive Zed,
 JetBrains, Chrome ACP/OpenBot and WSL acceptance remain unverified.** Before claiming a particular client works, use

@@ -118,8 +118,7 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
     assert hello["protocolVersion"] == 1
     assert hello["agentCapabilities"]["loadSession"]
     assert hello["agentCapabilities"]["mcpCapabilities"] == {"http": True, "sse": False}
-    assert hello["agentCapabilities"]["sessionCapabilities"] == {"fork": {}, "resume": {}, "close": {}}
-    assert "list" not in hello["agentCapabilities"]["sessionCapabilities"]
+    assert hello["agentCapabilities"]["sessionCapabilities"] == {"fork": {}, "list": {}, "resume": {}, "close": {}}
     expected_steering = {"supported": True, "modes": ["steer", "queue"], "unqueue": True}
     assert hello["agentCapabilities"]["_meta"]["steering"] == expected_steering
     assert hello["_meta"]["steering"] == expected_steering
@@ -2474,3 +2473,281 @@ def test_steering_validation_compaction_rejection_and_cancel_cleanup(peers, tmp_
     finally:
         compact_release.set()
         srv.close()
+
+
+def assert_valid_list_sessions_response(resp):
+    import re
+    assert set(resp) <= {"sessions", "nextCursor", "_meta"}
+    assert isinstance(resp["sessions"], list)
+    if "nextCursor" in resp:
+        assert isinstance(resp["nextCursor"], str) and resp["nextCursor"]
+    for item in resp["sessions"]:
+        assert set(item) <= {"sessionId", "cwd", "title", "updatedAt", "_meta"}
+        assert isinstance(item["sessionId"], str) and item["sessionId"]
+        assert isinstance(item["cwd"], str) and os.path.isabs(item["cwd"])
+        assert isinstance(item["updatedAt"], str)
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", item["updatedAt"]), item["updatedAt"]
+        if "title" in item:
+            assert isinstance(item["title"], str) and item["title"]
+    try:
+        from acp.schema import ListSessionsResponse
+    except ImportError:
+        return
+    ListSessionsResponse.model_validate(resp)
+
+
+def _touch_session(directory, ts):
+    os.utime(directory / "session.json", (ts, ts))
+    meta = directory / ".state" / "meta.json"
+    if meta.is_file():
+        os.utime(meta, (ts, ts))
+
+
+def _make_raw_session(sid, workdir, ts, *, title=None, archived=False):
+    directory = session.sessions_dir() / sid
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "config.json").write_text(json.dumps({"workdir": str(workdir), "model": "offline"}) + "\n",
+                                           encoding="utf-8")
+    info = {"id": sid, "cwd": str(workdir), "created": "2026-01-01T00:00:00+0000", "interactive": True}
+    if title is not None:
+        info["title"] = title
+    if archived:
+        info["archived"] = True
+    (directory / "session.json").write_text(json.dumps(info) + "\n", encoding="utf-8")
+    _touch_session(directory, ts)
+    return directory
+
+
+def test_session_list_discovery_cwd_filtering_and_validation(peers, tmp_path):
+    dir_a = tmp_path / "proj-a"
+    dir_b = tmp_path / "proj-b"
+    dir_empty = tmp_path / "proj-empty"
+    for d in (dir_a, dir_b, dir_empty):
+        d.mkdir()
+    link_a = tmp_path / "link-a"
+    link_a.symlink_to(dir_a)
+
+    srv = FakeResponses([])
+    configure_with(srv, api_base=f"{srv.url}/secret-token-path", api_key_env="SECRET_KEY_ENV")
+    try:
+        peer = peers()
+        # Reject before initialize.
+        early = peer.response(peer.send("session/list", {}))
+        assert early["error"]["code"] == -32600
+
+        peer.initialize()
+
+        # Empty list when no sessions exist.
+        empty = peer.request("session/list", {})
+        assert_valid_list_sessions_response(empty)
+        assert empty == {"sessions": []}
+
+        # Create sessions via both ACP and CLI/web session.create().
+        acp_titled = peer.new(dir_a)
+        prompt_text(peer, acp_titled, "/rename ACP Titled")
+        acp_untitled = peer.new(dir_a)
+
+        cli_titled = session.create(dir_a, interactive=True)
+        session.set_title(cli_titled, "CLI Session")
+
+        cli_transcript = session.create(dir_b, interactive=True)
+        transcript_item = {"role": "user",
+                           "content": [{"type": "input_text", "text": "<context>\nenv\n</context>\n\nFirst prompt"}]}
+        (cli_transcript / "transcript.json").write_text(json.dumps({"items": [transcript_item]}), encoding="utf-8")
+
+        # Assign distinct mtimes to verify newest-first ordering deterministically.
+        sroot = session.sessions_dir()
+        _touch_session(sroot / acp_untitled, 1_700_000_100)
+        _touch_session(cli_titled, 1_700_000_200)
+        _touch_session(sroot / acp_titled, 1_700_000_300)
+        _touch_session(cli_transcript, 1_700_000_400)
+
+        listed = peer.request("session/list", {})
+        assert_valid_list_sessions_response(listed)
+        assert "nextCursor" not in listed
+        assert [s["sessionId"] for s in listed["sessions"]] == [
+            cli_transcript.name, acp_titled, cli_titled.name, acp_untitled,
+        ]
+        by_id = {s["sessionId"]: s for s in listed["sessions"]}
+        assert by_id[cli_transcript.name]["cwd"] == str(dir_b.resolve())
+        assert by_id[cli_transcript.name]["title"] == "First prompt"
+        assert by_id[acp_titled]["cwd"] == str(dir_a.resolve())
+        assert by_id[acp_titled]["title"] == "ACP Titled"
+        assert by_id[cli_titled.name]["title"] == "CLI Session"
+        assert "title" not in by_id[acp_untitled]
+
+        # Must never leak credentials, env var names, or private URLs.
+        serialized = json.dumps(listed)
+        for sensitive in ("secret-token-path", "SECRET_KEY_ENV", "offline-test", srv.url):
+            assert sensitive not in serialized
+
+        # Filter by cwd (exact path and symlink resolving to the same directory).
+        only_a = peer.request("session/list", {"cwd": str(dir_a)})
+        assert_valid_list_sessions_response(only_a)
+        assert [s["sessionId"] for s in only_a["sessions"]] == [acp_titled, cli_titled.name, acp_untitled]
+
+        via_link = peer.request("session/list", {"cwd": str(link_a)})
+        assert_valid_list_sessions_response(via_link)
+        assert [s["sessionId"] for s in via_link["sessions"]] == [acp_titled, cli_titled.name, acp_untitled]
+
+        only_b = peer.request("session/list", {"cwd": str(dir_b)})
+        assert [s["sessionId"] for s in only_b["sessions"]] == [cli_transcript.name]
+
+        # Existing unmatched directory and nonexistent absolute directory return empty lists.
+        for empty_cwd in (str(dir_empty), str(tmp_path / "does-not-exist")):
+            res = peer.request("session/list", {"cwd": empty_cwd})
+            assert_valid_list_sessions_response(res)
+            assert res == {"sessions": []}
+
+        # Relative, empty, NUL, or non-string cwd must reject with -32602.
+        for bad_cwd in ("", ".", "relative/dir", 123, True, f"{dir_a}\x00evil"):
+            err = peer.response(peer.send("session/list", {"cwd": bad_cwd}))["error"]
+            assert err["code"] == -32602, bad_cwd
+
+        # A CLI-created session discovered via session/list can be loaded directly with its returned cwd.
+        discovered = by_id[cli_titled.name]
+        loaded = peer.request("session/load", {"sessionId": discovered["sessionId"],
+                                               "cwd": discovered["cwd"], "mcpServers": []})
+        assert "configOptions" in loaded
+    finally:
+        srv.close()
+
+
+def test_session_list_pagination_and_cursor_validation(peers, tmp_path, monkeypatch):
+    import base64
+    from freehand import acp
+
+    proj_a = tmp_path / "a"
+    proj_b = tmp_path / "b"
+    proj_a.mkdir()
+    proj_b.mkdir()
+
+    # In-process pagination tests with small page size: tie-breaking, exact boundary, concurrent insert, cwd filter.
+    monkeypatch.setattr(acp, "LIST_PAGE_SIZE", 2)
+    _make_raw_session("s1", proj_a, 1_700_000_100, title="One")
+    _make_raw_session("s2", proj_a, 1_700_000_200, title="Two-A")
+    _make_raw_session("s3", proj_a, 1_700_000_200, title="Two-B")   # same mtime as s2; s3 sorts before s2
+    _make_raw_session("s4", proj_a, 1_700_000_300, title="Three")
+    _make_raw_session("s5", proj_b, 1_700_000_400, title="Four-B")
+
+    out = []
+    server = acp.Server(out.append)
+    server.dispatch("initialize", {"protocolVersion": 1, "clientCapabilities": {}}, 1)
+
+    page1 = server.dispatch("session/list", {}, 2)
+    assert_valid_list_sessions_response(page1)
+    assert [s["sessionId"] for s in page1["sessions"]] == ["s5", "s4"]
+    assert "nextCursor" in page1
+
+    # Inserting a brand-new session mid-pagination must not duplicate items on page 2.
+    _make_raw_session("s6", proj_a, 1_700_000_500, title="Brand New")
+    page2 = server.dispatch("session/list", {"cursor": page1["nextCursor"]}, 3)
+    assert_valid_list_sessions_response(page2)
+    assert [s["sessionId"] for s in page2["sessions"]] == ["s3", "s2"]
+    assert "nextCursor" in page2
+
+    page3 = server.dispatch("session/list", {"cursor": page2["nextCursor"]}, 4)
+    assert_valid_list_sessions_response(page3)
+    assert [s["sessionId"] for s in page3["sessions"]] == ["s1"]
+    assert "nextCursor" not in page3
+
+    # Exact multiple of page size for proj_a (5 sessions -> 2, 2, 1; remove s1 -> 4 sessions -> 2, 2 with no cursor).
+    import shutil
+    shutil.rmtree(session.sessions_dir() / "s1")
+    fa1 = server.dispatch("session/list", {"cwd": str(proj_a)}, 5)
+    assert_valid_list_sessions_response(fa1)
+    assert [s["sessionId"] for s in fa1["sessions"]] == ["s6", "s4"]
+    assert "nextCursor" in fa1
+    fa2 = server.dispatch("session/list", {"cwd": str(proj_a), "cursor": fa1["nextCursor"]}, 6)
+    assert_valid_list_sessions_response(fa2)
+    assert [s["sessionId"] for s in fa2["sessions"]] == ["s3", "s2"]
+    assert "nextCursor" not in fa2
+
+    def b64u(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip("=")
+
+    bad_cursors = [
+        "", 123, True, "not-a-cursor", "not base64!", "a",
+        b64u({}),
+        b64u({"v": 2, "t": 1.0, "id": "s1"}),
+        b64u({"v": True, "t": 1.0, "id": "s1"}),
+        b64u({"v": 1, "t": True, "id": "s1"}),
+        b64u({"v": 1, "t": 1.0, "id": "../escape"}),
+        b64u({"v": 1, "t": 1.0, "id": "s1", "extra": 1}),
+    ]
+    for bad in bad_cursors:
+        with pytest.raises(acp.RpcError) as exc_info:
+            server.dispatch("session/list", {"cursor": bad}, 99)
+        assert exc_info.value.code == -32602, bad
+
+    # End-to-end subprocess pagination exceeding the real default LIST_PAGE_SIZE (50).
+    shutil.rmtree(session.sessions_dir())
+    total = 55
+    for idx in range(total):
+        _make_raw_session(f"bulk-{idx:03d}", proj_a, 1_700_000_000 + idx, title=f"Bulk {idx}")
+
+    peer = peers()
+    peer.initialize()
+    first = peer.request("session/list", {})
+    assert_valid_list_sessions_response(first)
+    assert len(first["sessions"]) == 50 and "nextCursor" in first
+    second = peer.request("session/list", {"cursor": first["nextCursor"]})
+    assert_valid_list_sessions_response(second)
+    assert len(second["sessions"]) == 5 and "nextCursor" not in second
+    collected = [s["sessionId"] for s in first["sessions"]] + [s["sessionId"] for s in second["sessions"]]
+    assert collected == [f"bulk-{idx:03d}" for idx in reversed(range(total))]
+    assert peer.response(peer.send("session/list", {"cursor": "invalid"}))["error"]["code"] == -32602
+
+
+def test_session_list_skips_corrupt_symlink_unsafe_and_archived(peers, tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    outside = tmp_path / "outside-session"
+    outside.mkdir()
+    (outside / "config.json").write_text(json.dumps({"workdir": str(work)}) + "\n", encoding="utf-8")
+    (outside / "session.json").write_text(json.dumps({"id": "outside", "cwd": str(work)}) + "\n", encoding="utf-8")
+
+    sroot = session.sessions_dir()
+    _make_raw_session("good-session", work, 1_700_000_500, title="Good")
+    _make_raw_session("archived-session", work, 1_700_000_600, title="Archived", archived=True)
+
+    # Symlinked session directory.
+    (sroot / "symlink-session").symlink_to(outside)
+    # Unsafe directory names (hidden / leading dash).
+    _make_raw_session(".hidden-session", work, 1_700_000_700, title="Hidden")
+    _make_raw_session("-dash-session", work, 1_700_000_700, title="Dash")
+    # Missing config.json.
+    (sroot / "no-config").mkdir()
+    (sroot / "no-config" / "session.json").write_text(json.dumps({"id": "no-config"}) + "\n", encoding="utf-8")
+    # Corrupt config.json.
+    (sroot / "corrupt-config").mkdir()
+    (sroot / "corrupt-config" / "config.json").write_text("{bad json", encoding="utf-8")
+    (sroot / "corrupt-config" / "session.json").write_text(json.dumps({"id": "corrupt-config"}) + "\n",
+                                                           encoding="utf-8")
+    # Missing / relative workdir in config.json.
+    for name, cfg in (("no-workdir", {"model": "x"}), ("rel-workdir", {"workdir": "relative/path"})):
+        d = sroot / name
+        d.mkdir()
+        (d / "config.json").write_text(json.dumps(cfg) + "\n", encoding="utf-8")
+        (d / "session.json").write_text(json.dumps({"id": name}) + "\n", encoding="utf-8")
+    # Missing session.json and corrupt session.json.
+    (sroot / "no-session-json").mkdir()
+    (sroot / "no-session-json" / "config.json").write_text(json.dumps({"workdir": str(work)}) + "\n", encoding="utf-8")
+    (sroot / "corrupt-session-json").mkdir()
+    (sroot / "corrupt-session-json" / "config.json").write_text(json.dumps({"workdir": str(work)}) + "\n",
+                                                                encoding="utf-8")
+    (sroot / "corrupt-session-json" / "session.json").write_text("{corrupt", encoding="utf-8")
+    # Symlinked config.json inside an otherwise normal directory.
+    (sroot / "symlink-config").mkdir()
+    (sroot / "symlink-config" / "config.json").symlink_to(outside / "config.json")
+    (sroot / "symlink-config" / "session.json").write_text(json.dumps({"id": "symlink-config"}) + "\n",
+                                                           encoding="utf-8")
+    # Stray regular file in sessions root.
+    (sroot / "stray-file").write_text("not a dir", encoding="utf-8")
+
+    peer = peers()
+    peer.initialize()
+    res = peer.request("session/list", {})
+    assert_valid_list_sessions_response(res)
+    assert [s["sessionId"] for s in res["sessions"]] == ["good-session"]
+    assert res["sessions"][0]["title"] == "Good"

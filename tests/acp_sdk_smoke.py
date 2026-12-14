@@ -63,7 +63,7 @@ async def check(root: Path):
             caps = hello.agent_capabilities
             assert hello.protocol_version == 1 and caps.load_session
             assert caps.session_capabilities.fork is not None and caps.session_capabilities.resume is not None
-            assert caps.session_capabilities.list is None
+            assert caps.session_capabilities.list is not None
             opened = await agent.new_session(cwd=str(work), mcp_servers=[])
             sid = opened.session_id
             opt_ids = {o.root.id: o.root for o in (opened.config_options or [])}
@@ -113,7 +113,16 @@ async def check(root: Path):
             await asyncio.wait_for(client.info_seen.wait(), 5)
             assert not client.replayed.is_set()
             assert client.session_info[sid].title == "SDK Smoke"
-        print("ACP SDK 0.8.1: initialize, new, text, tool updates, cancel, load, resume, fork and info passed.")
+            listed_all = await agent.list_sessions()
+            by_id = {s.session_id: s for s in listed_all.sessions}
+            assert {sid, forked.session_id} <= set(by_id)
+            assert by_id[sid].title == "SDK Smoke" and by_id[sid].cwd == str(work.resolve())
+            assert by_id[sid].updated_at
+            listed_work = await agent.list_sessions(cwd=str(work))
+            assert [s.session_id for s in listed_work.sessions] == [sid]
+            listed_wt = await agent.list_sessions(cwd=str(worktree))
+            assert [s.session_id for s in listed_wt.sessions] == [forked.session_id]
+        print("ACP SDK 0.8.1: initialize, new, list, text, tool updates, cancel, load, resume, fork and info passed.")
     finally:
         srv.close()
 

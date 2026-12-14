@@ -5,6 +5,7 @@ import base64
 import binascii
 import contextlib
 import json
+import math
 import os
 import queue
 import re
@@ -38,6 +39,8 @@ TOOL_LOCATIONS_MAX = 10
 DIFF_MAX_FILES = 20
 DIFF_MAX_FILE_BYTES = 64 * 1024
 DIFF_MAX_TOTAL_BYTES = 256 * 1024
+LIST_PAGE_SIZE = 50
+_SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _SHELL_OP_CHARS = frozenset("();<>|&")
 _BASH_READ_CMDS = frozenset({"cat", "head", "tail", "nl", "wc", "ls", "stat", "file", "tree"})
 _BASH_SEARCH_CMDS = frozenset({"rg", "grep", "egrep", "fgrep", "ag"})
@@ -155,6 +158,28 @@ def string(obj: dict[str, Any], key: str) -> str:
 def _iso_utc(ts: float | None = None) -> str:
     t = time.time() if ts is None else float(ts)
     return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _encode_list_cursor(updated: float, sid: str) -> str:
+    payload = json.dumps({"v": 1, "t": updated, "id": sid}, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _decode_list_cursor(raw: Any) -> tuple[float, str]:
+    if not isinstance(raw, str) or not raw or len(raw) > 1024 or not re.fullmatch(r"[A-Za-z0-9_-]+", raw):
+        raise RpcError(-32602, "Invalid cursor.")
+    padded = raw + "=" * (-len(raw) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    except (ValueError, binascii.Error, UnicodeDecodeError):
+        raise RpcError(-32602, "Invalid cursor.") from None
+    if not isinstance(data, dict) or set(data) != {"v", "t", "id"}:
+        raise RpcError(-32602, "Invalid cursor.")
+    version, updated, sid = data["v"], data["t"], data["id"]
+    if (type(version) is not int or version != 1 or type(updated) not in (int, float)
+            or not math.isfinite(updated) or not isinstance(sid, str) or not _SESSION_ID_RE.fullmatch(sid)):
+        raise RpcError(-32602, "Invalid cursor.")
+    return float(updated), sid
 
 
 def _session_locked(directory: Path) -> bool:
@@ -1576,12 +1601,14 @@ class Server:
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
                                           "mcpCapabilities": {"http": True, "sse": False},
-                                          "sessionCapabilities": {"fork": {}, "resume": {}, "close": {}},
+                                          "sessionCapabilities": {"fork": {}, "list": {}, "resume": {}, "close": {}},
                                           "_meta": {"steering": dict(steering)}},
                     "authMethods": [],
                     "_meta": {"steering": dict(steering)}}
         if not self.initialized:
             raise RpcError(-32600, "Initialize the connection first.")
+        if method == "session/list":
+            return self.list_sessions(params)
         if method in ("session/new", "session/load", "session/resume", "session/fork"):
             return self.open(params, mode=method.split("/", 1)[1])
         if method not in ("session/prompt", "session/cancel", "session/close",
@@ -1616,6 +1643,88 @@ class Server:
             return None
         return {}
 
+    def list_sessions(self, params: dict[str, Any]) -> dict[str, Any]:
+        target_cwd: Path | None = None
+        raw_cwd = params.get("cwd")
+        if raw_cwd is not None:
+            if not isinstance(raw_cwd, str) or not raw_cwd or "\x00" in raw_cwd:
+                raise RpcError(-32602, "cwd must be a nonempty absolute path.")
+            cwd_path = Path(raw_cwd)
+            if not cwd_path.is_absolute():
+                raise RpcError(-32602, "cwd must be an absolute path.")
+            try:
+                target_cwd = cwd_path.resolve()
+            except OSError:
+                raise RpcError(-32602, "cwd must be a valid absolute path.") from None
+        raw_cursor = params.get("cursor")
+        after = _decode_list_cursor(raw_cursor) if raw_cursor is not None else None
+        root = session.sessions_dir()
+        if not root.is_dir():
+            return {"sessions": []}
+        try:
+            candidates = list(root.iterdir())
+        except OSError:
+            return {"sessions": []}
+        rows: list[tuple[float, str, dict[str, Any]]] = []
+        for entry in candidates:
+            sid = entry.name
+            if not _SESSION_ID_RE.fullmatch(sid):
+                continue
+            try:
+                if entry.is_symlink() or not entry.is_dir():
+                    continue
+                cfg_path = entry / "config.json"
+                sess_path = entry / "session.json"
+                if (cfg_path.is_symlink() or not cfg_path.is_file()
+                        or sess_path.is_symlink() or not sess_path.is_file()):
+                    continue
+                config = json.loads(cfg_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(config, dict):
+                continue
+            raw_workdir = config.get("workdir")
+            if not isinstance(raw_workdir, str) or not raw_workdir or "\x00" in raw_workdir:
+                continue
+            workdir_path = Path(raw_workdir)
+            if not workdir_path.is_absolute():
+                continue
+            try:
+                session_cwd = workdir_path.resolve()
+            except OSError:
+                continue
+            if target_cwd is not None and session_cwd != target_cwd:
+                continue
+            try:
+                info = session.info(entry)
+            except (OSError, ValueError):
+                continue
+            if not info or info.get("archived"):
+                continue
+            updated = float(info.get("updated") or 0.0)
+            with contextlib.suppress(OSError):
+                updated = max(updated, sess_path.stat().st_mtime)
+            item: dict[str, Any] = {
+                "sessionId": sid,
+                "cwd": str(session_cwd),
+                "updatedAt": _iso_utc(updated),
+            }
+            raw_title = info.get("title")
+            title = raw_title.strip() if isinstance(raw_title, str) else ""
+            if title:
+                item["title"] = title
+            rows.append((updated, sid, item))
+        rows.sort(key=lambda row: (row[0], row[1]), reverse=True)
+        if after is not None:
+            rows = [row for row in rows if (row[0], row[1]) < after]
+        page_size = max(1, int(LIST_PAGE_SIZE))
+        page = rows[:page_size]
+        result: dict[str, Any] = {"sessions": [row[2] for row in page]}
+        if len(rows) > page_size:
+            last_updated, last_sid, _ = page[-1]
+            result["nextCursor"] = _encode_list_cursor(last_updated, last_sid)
+        return result
+
     def open(self, params: dict[str, Any], *, mode: str) -> dict[str, Any]:
         replacing = mode in ("load", "resume") and params.get("sessionId") in self.sessions
         if len(self.sessions) >= 64 and not replacing:
@@ -1631,7 +1740,7 @@ class Server:
             directory = session.create(cwd, interactive=True, overrides=self.overrides)
         else:
             sid = string(params, "sessionId")
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sid):
+            if not _SESSION_ID_RE.fullmatch(sid):
                 raise RpcError(-32602, "Invalid sessionId.")
             source = session.sessions_dir() / sid
             if source.is_symlink() or not (source / "config.json").is_file():

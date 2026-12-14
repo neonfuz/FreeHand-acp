@@ -21,6 +21,82 @@ from freehand import __version__, acp_mcp, control, mcp, session, ui
 from freehand.runtime.agent import image_part
 
 MAX_BYTES = 16 * 1024 * 1024
+USAGE_KEYS = ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
+SAFE_COMPACTION_SKIPS = frozenset({
+    "not enough context space to generate a summary",
+    "the summary was empty, incomplete, refused, or contained tool calls",
+    "the summary would not reduce the context",
+    "the transcript changed while summarizing; kept the edit",
+})
+
+
+def classify_error(summary: str, *,
+                   fallback: str = "The Freehand turn failed due to an internal error.") -> tuple[int, str]:
+    """Map an internal error summary to a safe JSON-RPC (code, message) without echoing provider bodies or secrets."""
+    text = (summary or "").strip()
+    head, _, detail = text.partition(": ")
+    if "GitHub Copilot sign-in was not accepted" in text:
+        return -32000, "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` in a terminal."
+    if text.startswith("Vertex AI needs Google's sign-in library"):
+        return -32000, "Vertex AI sign-in library is missing. Install `freehand-ai[vertex]`."
+    if text.startswith(("Not signed in to Google Cloud", "The Google sign-in could not be refreshed")):
+        return -32000, ("Google Cloud authentication required. "
+                        "Run `gcloud auth application-default login` in a terminal.")
+    if text.startswith(("not signed in with ChatGPT", "the ChatGPT sign-in is no longer valid")):
+        return -32000, "Authentication required. Run `freehand login` in a terminal first."
+    match = re.search(r"\bHTTP (\d{3})\b", head)
+    if match:
+        status = int(match.group(1))
+        if "no credit or quota left" in head or status == 402:
+            return -32603, f"The model service reported insufficient credit or quota (HTTP {status})."
+        if status == 401:
+            return -32000, ("Authentication failed (HTTP 401). "
+                            "Check your credentials or run `freehand login` in a terminal.")
+        if status == 403:
+            return -32603, ("The model service refused the request (HTTP 403). "
+                            "Check your account permissions and model access.")
+        if status == 404:
+            return -32603, "The model or endpoint was not found (HTTP 404). Check the selected model or api_base."
+        if status == 413:
+            return -32603, "The request was too large for the model service (HTTP 413)."
+        if status == 429:
+            return -32603, ("The model service rate-limited the request (HTTP 429). "
+                            "Retry shortly or check your account limits.")
+        if status >= 500:
+            return -32603, f"The model service returned a server error (HTTP {status}). Retry shortly."
+        if status in (400, 422):
+            return -32603, f"The model service rejected the request (HTTP {status})."
+        return -32603, f"The model service returned HTTP {status}."
+    if "sent a reply that could not be read" in head:
+        return -32603, "The model service returned an unreadable response."
+    if "returned no assistant text or tool calls" in text:
+        return -32603, "The model returned no assistant text or tool calls."
+    if head.startswith("No answer from "):
+        low = detail.lower()
+        if "connection was refused" in low or "nothing is listening" in low:
+            return -32603, "Could not connect to the model service (connection refused)."
+        if "dns" in low or "could not be found" in low:
+            return -32603, "Could not reach the model service (DNS lookup failed)."
+        if "did not answer in time" in low or "timed out" in low:
+            return -32603, "The model service timed out before completing the response."
+        if "connection was cut" in low:
+            return -32603, "The connection to the model service was interrupted before the reply finished."
+        if "ssl" in low or "certificate" in low:
+            return -32603, "TLS/SSL verification failed while connecting to the model service."
+        return -32603, "Could not reach the model service. Check your network connection and api_base."
+    return -32603, fallback
+
+
+def safe_compaction_note(event: dict[str, Any]) -> str:
+    note = str(event.get("note") or ui.compaction_note(event))
+    prefix = "Context compaction skipped: "
+    if not note.startswith(prefix):
+        return note
+    reason = note[len(prefix):]
+    if reason in SAFE_COMPACTION_SKIPS:
+        return note
+    _, safe = classify_error(reason, fallback="an internal error occurred.")
+    return prefix + safe
 
 
 class RpcError(Exception):
@@ -92,6 +168,7 @@ class Conversation:
         self.cancel_done = threading.Event()
         self.cancel_done.set()
         self.status = "error"
+        self.summary = ""
         self.not_sent = False               # the turn ended before the prompt was recorded
         self.tool: str | None = None
         self.output = ""
@@ -120,6 +197,55 @@ class Conversation:
             self.update(sessionUpdate="tool_call_update", toolCallId=self.tool, status=status,
                         content=[{"type": "content", "content": {"type": "text", "text": text}}])
 
+    def _meta_usage(self) -> dict[str, int]:
+        agent = getattr(self.ctl, "agent", None)
+        meta = getattr(agent, "meta", None) or {}
+        return {key: int(meta.get(key) or 0) for key in USAGE_KEYS}
+
+    def _turn_usage(self, start: dict[str, int]) -> dict[str, int] | None:
+        end = self._meta_usage()
+        inp = max(0, end["input_tokens"] - start["input_tokens"])
+        out = max(0, end["output_tokens"] - start["output_tokens"])
+        cached = max(0, end["cached_tokens"] - start["cached_tokens"])
+        written = max(0, end["cache_write_tokens"] - start["cache_write_tokens"])
+        thought = max(0, end["reasoning_tokens"] - start["reasoning_tokens"])
+        total = inp + out
+        if not (total or cached or written or thought):
+            return None
+        usage: dict[str, int] = {"inputTokens": inp, "outputTokens": out, "totalTokens": total}
+        if cached:
+            usage["cachedReadTokens"] = cached
+        if written:
+            usage["cachedWriteTokens"] = written
+        if thought:
+            usage["thoughtTokens"] = thought
+        return usage
+
+    def usage_payload(self) -> dict[str, Any] | None:
+        agent = getattr(self.ctl, "agent", None)
+        if agent is None:
+            return None
+        meta = agent.meta
+        if not (agent.context_est is not None or meta.get("last_context_tokens") or meta.get("model_calls")
+                or meta.get("input_tokens") or meta.get("output_tokens") or meta.get("cost_usd")):
+            return None
+        used = agent.context_est if agent.context_est is not None else meta.get("last_context_tokens")
+        payload: dict[str, Any] = {
+            "sessionUpdate": "usage_update",
+            "used": max(0, int(used or 0)),
+            "size": max(0, int(agent.cfg.get("context_window") or 0)),
+        }
+        tracked = bool(meta.get("model_calls") or meta.get("input_tokens") or meta.get("output_tokens")
+                       or meta.get("cost_usd"))
+        if meta.get("cost_known", True) is not False and tracked and meta.get("cost_usd") is not None:
+            payload["cost"] = {"amount": round(float(meta["cost_usd"]), 6), "currency": "USD"}
+        return payload
+
+    def emit_usage(self) -> None:
+        payload = self.usage_payload()
+        if payload is not None:
+            self.update(**payload)
+
     def event(self, event: dict[str, Any]) -> None:
         with self.lock:
             if not self.active:
@@ -130,6 +256,13 @@ class Conversation:
             elif kind in ("retry", "transport_fallback"):
                 # ACP chunks cannot be retracted; separate a restarted response from its partial predecessor.
                 self.text("agent_message_chunk", "\n\n[Retrying the model request; partial output may repeat.]\n\n")
+            elif kind == "compaction_start":
+                self.text("agent_message_chunk", "\n\n[Compacting context…]\n\n")
+            elif kind in ("compaction", "compaction_failed"):
+                self.text("agent_message_chunk", f"\n\n[{safe_compaction_note(event)}]\n\n")
+                self.emit_usage()
+            elif kind in ("usage", "context_edit"):
+                self.emit_usage()
             elif kind == "tool_start":
                 self.start_tool(event)
             elif kind == "tool_output" and self.tool:
@@ -140,10 +273,11 @@ class Conversation:
                 self.tool = None
             elif kind == "turn_end":
                 self.status = event["status"]
+                self.summary = str(event.get("summary") or "")
                 # only a session another process took first ends in an error with the message handed back
                 self.not_sent = self.status == "error" and bool(event.get("not_sent"))
                 if self.status not in ("replied", "interrupted", "error"):
-                    self.text("agent_message_chunk", event.get("summary", ""))
+                    self.text("agent_message_chunk", self.summary)
 
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
         text, images = content(blocks)
@@ -152,7 +286,10 @@ class Conversation:
                 raise RpcError(-32000, "A prompt is already running in this session.")
             if session.credentials_problem(self.ctl.agent.cfg):
                 raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
-            self.active, self.cancelled, self.status, self.not_sent = True, False, "error", False
+            if hasattr(self.ctl.agent, "sync"):
+                self.ctl.agent.sync()
+            start_usage = self._meta_usage()
+            self.active, self.cancelled, self.status, self.summary, self.not_sent = True, False, "error", "", False
         try:
             self.ctl.send(text, images)
         except Exception:
@@ -174,17 +311,23 @@ class Conversation:
                         self.update(sessionUpdate="config_option_update", configOptions=self.options())
                     reasons = {"replied": "end_turn", "done": "end_turn", "stopped_refusal": "refusal",
                                "stopped_max_turns": "max_turn_requests", "context_full": "max_tokens"}
+                    usage = self._turn_usage(start_usage)
+                    extra = {"usage": usage} if usage else {}
                     if self.not_sent:
                         # -32000 as for the busy check in prompt(): nothing was recorded, so the client may resend
                         reply = {"error": {"code": -32000, "message": "Session is running in another Freehand "
                                                                       "process; the prompt was not sent."}}
                     elif self.cancelled or self.status == "interrupted":
-                        reply = {"result": {"stopReason": "cancelled"}}
+                        reply = {"result": {"stopReason": "cancelled", **extra}}
                     elif self.status in reasons:
-                        reply = {"result": {"stopReason": reasons[self.status]}}
+                        reply = {"result": {"stopReason": reasons[self.status], **extra}}
+                    elif self.status == "stopped_usage_limit":
+                        reply = {"error": {"code": -32603, "message": self.summary or "Usage limit reached."}}
+                    elif self.status == "stopped_max_cost":
+                        reply = {"error": {"code": -32603, "message": self.summary or "Session cost limit reached."}}
                     else:
-                        reply = {"error": {"code": -32603,
-                                           "message": "The Freehand turn failed or reached a usage limit."}}
+                        code, message = classify_error(self.summary)
+                        reply = {"error": {"code": code, "message": message}}
                     self.active = False
                     finish(rid, reply)
                     return
@@ -270,6 +413,11 @@ class Conversation:
                 self.start_tool(event)
                 self.tool_update(event.get("output", ""), "completed" if event.get("ok") else "failed")
                 self.tool = None
+            elif kind == "compaction":
+                note = safe_compaction_note(event)
+                if note:
+                    self.text("agent_message_chunk", f"\n\n[{note}]\n\n")
+        self.emit_usage()
 
     def close(self) -> None:
         self.cancel()

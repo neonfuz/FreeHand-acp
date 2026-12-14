@@ -565,6 +565,8 @@ class Controller:
             self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
         elif kind == "transcript_edit":
             self.emit({**edit_event(data, data.get("when") == "between turns"), "state": self.state()})
+        elif kind == "usage":
+            self.emit({"type": "usage", **data})
         elif kind == "delivered":
             text = str(data.get("text", ""))
             with self.lock:

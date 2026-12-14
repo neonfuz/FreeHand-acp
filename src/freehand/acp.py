@@ -9,14 +9,21 @@ import os
 import queue
 import re
 import select
+import shutil
 import signal
 import sys
 import threading
 import time
 import uuid
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 from freehand import __version__, acp_mcp, connections, control, mcp, session, ui, usercommands
 from freehand.runtime import osutil
@@ -126,6 +133,30 @@ def string(obj: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value or "\x00" in value:
         raise RpcError(-32602, f"{key} must be a nonempty string.")
     return value
+
+
+def _iso_utc(ts: float | None = None) -> str:
+    t = time.time() if ts is None else float(ts)
+    return datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _session_locked(directory: Path) -> bool:
+    """Whether another Freehand process holds the session lock on *directory*."""
+    if fcntl is None:
+        return False
+    try:
+        fd = os.open(directory / ".state" / "session.lock", os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
 
 
 def parse_command(text: str) -> tuple[str, str] | None:
@@ -294,6 +325,20 @@ class Conversation:
     def emit_commands(self) -> None:
         self.update(sessionUpdate="available_commands_update", availableCommands=self.commands())
 
+    def emit_session_info(self, title: str | None = None, *, updated: float | None = None) -> None:
+        info = session.info(self.ctl.dir) if title is None or updated is None else {}
+        if title is None:
+            title = str(info.get("title") or "").strip()
+        if not title:
+            return
+        if updated is None:
+            updated = info.get("updated")
+            try:
+                updated = max(float(updated or 0), (self.ctl.dir / "session.json").stat().st_mtime)
+            except OSError:
+                pass
+        self.update(sessionUpdate="session_info_update", title=title, updatedAt=_iso_utc(updated))
+
     def _mcp_lists(self) -> tuple[list[str], list[str]]:
         try:
             bound = acp_mcp.binding(self.ctl.dir)
@@ -394,6 +439,7 @@ class Conversation:
         if not title:
             return "Usage: /rename <title>"
         session.set_title(self.ctl.dir, title)
+        self.emit_session_info(title)
         return f"Session renamed to: {title}"
 
     def _cmd_skills(self) -> str:
@@ -592,9 +638,17 @@ class Conversation:
 
     def event(self, event: dict[str, Any]) -> None:
         with self.lock:
-            if not self.active:
+            if getattr(self.ctl, "closed", False):
                 return
             kind = event["type"]
+            if kind == "title":
+                # Background auto_title() finishes after active turns end; still deliver the updated title.
+                title = str(event.get("title") or "").strip()
+                if title:
+                    self.emit_session_info(title)
+                return
+            if not self.active:
+                return
             if kind in ("text", "reasoning"):
                 self.text("agent_message_chunk" if kind == "text" else "agent_thought_chunk", event.get("delta", ""))
             elif kind in ("retry", "transport_fallback"):
@@ -900,14 +954,17 @@ class Conversation:
 
     def close(self) -> None:
         self.cancel()
-        self.ctl.closed = True
+        with self.lock:
+            self.ctl.closed = True
         self.ctl.suggestions.cancel()
         if self.ctl.tail:
             self.ctl.tail.set()
         if self.finished:
             self.finished.join(10)
         self.broker.close()
-        self.ctl.listeners.remove(self.event)
+        with self.ctl.lock:
+            with contextlib.suppress(ValueError):
+                self.ctl.listeners.remove(self.event)
 
 
 class Server:
@@ -964,11 +1021,16 @@ class Server:
             reply = {"error": {"code": -32603, "message": "Freehand could not complete the request."}}
         if not notification:
             self.finish(rid, reply)
-            if method in ("session/new", "session/load") and "result" in reply:
-                sid = reply["result"].get("sessionId") if method == "session/new" else params.get("sessionId")
+            if method in ("session/new", "session/load", "session/resume", "session/fork") and "result" in reply:
+                sid = (reply["result"].get("sessionId") if method in ("session/new", "session/fork")
+                       else params.get("sessionId"))
                 conv = self.sessions.get(sid) if isinstance(sid, str) else None
                 if conv is not None:
                     conv.emit_commands()
+                    if method in ("session/resume", "session/fork"):
+                        conv.emit_usage()
+                    if method in ("session/load", "session/resume", "session/fork"):
+                        conv.emit_session_info()
 
     def dispatch(self, method: str, params: dict[str, Any], rid: Any) -> dict[str, Any]:
         if method == "initialize":
@@ -982,12 +1044,15 @@ class Server:
             return {"protocolVersion": 1, "agentInfo": {"name": "freehand", "version": __version__},
                     "agentCapabilities": {"loadSession": True,
                                           "promptCapabilities": {"image": True, "embeddedContext": True},
-                                          "mcpCapabilities": {"http": True, "sse": False}}, "authMethods": []}
+                                          "mcpCapabilities": {"http": True, "sse": False},
+                                          "sessionCapabilities": {"fork": {}, "resume": {}, "close": {}}},
+                    "authMethods": []}
         if not self.initialized:
             raise RpcError(-32600, "Initialize the connection first.")
-        if method in ("session/new", "session/load"):
-            return self.open(params, load=method == "session/load")
-        if method not in ("session/prompt", "session/cancel", "session/set_config_option", "session/set_model"):
+        if method in ("session/new", "session/load", "session/resume", "session/fork"):
+            return self.open(params, mode=method.split("/", 1)[1])
+        if method not in ("session/prompt", "session/cancel", "session/close",
+                          "session/set_config_option", "session/set_model"):
             raise RpcError(-32601, "Method not found")
         sid = string(params, "sessionId")
         conv = self.sessions.get(sid)
@@ -995,6 +1060,9 @@ class Server:
             raise RpcError(-32602, "Unknown sessionId; create or load the session first.")
         if method == "session/cancel":
             conv.cancel()
+        elif method == "session/close":
+            conv.close()
+            del self.sessions[sid]
         elif method == "session/set_config_option":
             key = string(params, "configId")
             if (key not in ("connection", "model", "reasoning_effort", "compaction")
@@ -1009,33 +1077,60 @@ class Server:
             conv.prompt(rid, params.get("prompt"), self.finish)
         return {}
 
-    def open(self, params: dict[str, Any], *, load: bool) -> dict[str, Any]:
-        if len(self.sessions) >= 64 and (not load or params.get("sessionId") not in self.sessions):
+    def open(self, params: dict[str, Any], *, mode: str) -> dict[str, Any]:
+        replacing = mode in ("load", "resume") and params.get("sessionId") in self.sessions
+        if len(self.sessions) >= 64 and not replacing:
             raise RpcError(-32001, "Too many open sessions; start another ACP connection.")
         cwd = Path(string(params, "cwd"))
         if not cwd.is_absolute() or not cwd.is_dir():
             raise RpcError(-32602, "cwd must be an existing absolute directory.")
         cwd = cwd.resolve()
-        specs = acp_mcp.validate(params.get("mcpServers"), cwd)
-        if load:
+        raw_mcp = ([] if mode in ("fork", "resume") and params.get("mcpServers") is None
+                   else params.get("mcpServers"))
+        specs = acp_mcp.validate(raw_mcp, cwd)
+        if mode == "new":
+            directory = session.create(cwd, interactive=True, overrides=self.overrides)
+        else:
             sid = string(params, "sessionId")
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", sid):
                 raise RpcError(-32602, "Invalid sessionId.")
-            directory = session.sessions_dir() / sid
-            if directory.is_symlink() or not (directory / "config.json").is_file():
+            source = session.sessions_dir() / sid
+            if source.is_symlink() or not (source / "config.json").is_file():
                 raise RpcError(-32602, "Session not found.")
-            config = json.loads(osutil.read_text((directory / "config.json")))
-            if Path(config["workdir"]).resolve() != cwd:
-                raise RpcError(-32602, "cwd does not match the saved session directory.")
-            old = self.sessions.get(sid)
-            if old:
-                if old.active:
-                    raise RpcError(-32000, "Cannot load a session while a prompt is running.")
-                old.close()
-                del self.sessions[sid]
-        else:
-            directory = session.create(cwd, interactive=True, overrides=self.overrides)
-        broker = acp_mcp.Broker(directory, specs)
+            config = json.loads(osutil.read_text(source / "config.json"))
+            if not isinstance(config, dict) or not isinstance(config.get("workdir"), str):
+                raise ValueError("Invalid session config.")
+            if mode in ("load", "resume"):
+                if Path(config["workdir"]).resolve() != cwd:
+                    raise RpcError(-32602, "cwd does not match the saved session directory.")
+                old = self.sessions.get(sid)
+                if old:
+                    if old.active or old.ctl.busy:
+                        raise RpcError(-32000, f"Cannot {mode} a session while a prompt is running.")
+                    if old.ctl.locked_elsewhere():
+                        raise RpcError(-32000, "Session is running in another Freehand process.")
+                    old.close()
+                    del self.sessions[sid]
+                elif _session_locked(source):
+                    raise RpcError(-32000, "Session is running in another Freehand process.")
+                directory = source
+            else:
+                old = self.sessions.get(sid)
+                if old:
+                    if old.active or old.ctl.busy:
+                        raise RpcError(-32000, "Cannot fork a session while a prompt is running.")
+                    if old.ctl.locked_elsewhere():
+                        raise RpcError(-32000, "Session is running in another Freehand process.")
+                    old.ctl._wait_snapshot()
+                elif _session_locked(source):
+                    raise RpcError(-32000, "Session is running in another Freehand process.")
+                directory = session.fork(source, cwd=cwd)
+        try:
+            broker = acp_mcp.Broker(directory, specs)
+        except Exception:
+            if mode == "fork":
+                shutil.rmtree(directory, ignore_errors=True)
+            raise
         try:
             ctl = control.Controller(directory, cwd)
             if ctl.locked_elsewhere():
@@ -1044,13 +1139,13 @@ class Server:
             known = acp_mcp.servers(session.load_settings(), directory)
             names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
             ctl.mcp_names = names
-            if load and not ctl.fresh:
+            if mode != "new" and not ctl.fresh:
                 ctl.mcp_refresh = ("<context>\nMCP connections have been refreshed for this session. "
                                    "The current server list replaces the earlier list.\n"
                                    + (mcp.note(names, session.own_command() + " mcp") if names else "No MCP servers.")
                                    + "\n</context>")
             conv = Conversation(ctl, broker, self.write)
-            if load:
+            if mode == "load":
                 conv.replay()
             self.sessions[directory.name] = conv
         except Exception:
@@ -1058,16 +1153,20 @@ class Server:
                 ctl.closed = True
                 ctl.suggestions.cancel()
             broker.close()
+            if mode == "fork":
+                shutil.rmtree(directory, ignore_errors=True)
             raise
         listed = conv.models()
         setup = {"configOptions": conv.options(listed), "models": conv.legacy_models(listed)}
-        return setup if load else {"sessionId": directory.name, **setup}
+        return {"sessionId": directory.name, **setup} if mode in ("new", "fork") else setup
 
     def close(self) -> None:
-        for conv in self.sessions.values():
+        convs = list(self.sessions.values())
+        for conv in convs:
             conv.cancel()
-        for conv in self.sessions.values():
+        for conv in convs:
             conv.close()
+        self.sessions.clear()
 
 
 class Stdio:

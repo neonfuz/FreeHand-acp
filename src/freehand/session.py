@@ -883,30 +883,56 @@ def copy_journal(src: Path, new: Path) -> None:
 
 
 def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict[str, Any]] | None = None,
-         rewind_users: int | None = None) -> Path:
-    """A new session in *d*'s folder holding its conversation: the transcript (or *items*, the part of it kept),
-    the journal it is shown from (with a rewind of every message from number *rewind_users* on), the message
-    records (or *messages*), the images and the file snapshots; titled "… (branch)". *d* is left as it is, and so
-    are the files in the folder: both sessions work on them. (/fork in the terminal, `--resume ID --fork`.)"""
+         rewind_users: int | None = None, cwd: Path | None = None) -> Path:
+    """A new session holding *d*'s conversation: the transcript (or *items*, the part of it kept), the journal it is
+    shown from (with a rewind of every message from number *rewind_users* on), the message records (or *messages*),
+    the images, and (when staying in *d*'s directory) the file snapshots; titled "… (branch)". *d* is left as it is,
+    and so are the files in the folder: both sessions work on them. When *cwd* differs from *d*'s working directory
+    (e.g. a new worktree), config.json's workdir and project trust follow *cwd* and snapshots are not copied."""
     import shutil
 
     from freehand.runtime.agent import Agent
     if items is None:
         items = _transcript_items(d)
     src = info(d)
-    new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
-                 project=project_path(src) is not None)
-    for name in ("config.json", "prompt.md", "snapshots.json"):
+    parent_workdir: str | None = None
+    try:
+        src_cfg = json.loads((d / "config.json").read_text(encoding="utf-8"))
+        if isinstance(src_cfg, dict) and isinstance(src_cfg.get("workdir"), str):
+            parent_workdir = src_cfg["workdir"]
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+    parent_raw = parent_workdir or src.get("cwd")
+    if cwd is None:
+        target_cwd = Path(src.get("cwd") or Path.cwd())
+        same_cwd = True
+    else:
+        target_cwd = cwd.resolve()
+        same_cwd = parent_raw is not None and Path(parent_raw).resolve() == target_cwd
+    new = create(target_cwd, interactive=bool(src.get("interactive", True)),
+                 project=True if not same_cwd else (project_path(src) is not None))
+    copy_files = ("config.json", "prompt.md", "snapshots.json") if same_cwd else ("config.json", "prompt.md")
+    for name in copy_files:
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
-    for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
+    if not same_cwd and (new / "config.json").exists():
+        cfg = json.loads((new / "config.json").read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            cfg["workdir"] = str(target_cwd)
+            cfg["project_instructions"] = trust(target_cwd) is True
+            _atomic_write_json(new / "config.json", cfg)
+    copy_dirs = (("images", imagefiles.DIRECTORY, "snapshots.git") if same_cwd
+                 else ("images", imagefiles.DIRECTORY))
+    for name in copy_dirs:
         if (d / name).is_dir():
             shutil.copytree(d / name, new / name)
     (new / "log").mkdir(exist_ok=True)
     copy_journal(d, new)
     meta = {}
     try:
-        meta = json.loads(osutil.read_text((d / ".state" / "meta.json")))
+        loaded_meta = json.loads(osutil.read_text(d / ".state" / "meta.json"))
+        if isinstance(loaded_meta, dict):
+            meta = loaded_meta
     except (FileNotFoundError, ValueError):
         pass
     if rewind_users is not None:                    # what came after, taken back as a rewind takes it back
@@ -918,6 +944,8 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
             messages = json.loads(osutil.read_text((d / "messages.json")))
         except (FileNotFoundError, ValueError):
             messages = []
+    if not same_cwd and isinstance(messages, list):
+        messages = [{**m, "commit": None} if isinstance(m, dict) else m for m in messages]
     _atomic_write_json(new / "messages.json", messages)
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}

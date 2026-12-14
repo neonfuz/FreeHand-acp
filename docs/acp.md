@@ -86,16 +86,18 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 - `session/new`: creates a normal Freehand session in an existing absolute `cwd`, then emits an
   `available_commands_update` notification listing the session's slash commands and skills.
 - `session/prompt`: handles built-in slash commands, expands dynamic commands and skills, or starts a model turn that
-  streams assistant text, reasoning when provided by the model, tool starts, running command output, final tool status,
-  context-usage updates (`usage_update`) and compaction notices. The result reports the turn's stop reason and per-turn
-  token `usage` when tokens were used. Invalid or unsupported content is rejected. A retry notice separates restarted
-  model output; already-streamed partial text cannot be retracted over ACP.
+  streams assistant text, reasoning when provided by the model, tool starts (with conservative `kind` and clickable
+  `locations`), running command output, final tool status with structured `rawOutput`, turn-end snapshot-backed `diff`
+  blocks when files changed, context-usage updates (`usage_update`) and compaction notices. The result reports the
+  turn's stop reason and per-turn token `usage` when tokens were used. Invalid or unsupported content is rejected. A
+  retry notice separates restarted model output; already-streamed partial text cannot be retracted over ACP.
 - `session/cancel`: stops the model request and running command, including an active session MCP request. The original
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
-- `session/load`: uses an exact Freehand session ID, replays saved messages, tools and compaction notices, emits a
-  `usage_update` when prior usage exists, binds the client's current MCP servers, and emits an
-  `available_commands_update` and (when the session has a title) `session_info_update` after the `session/load`
-  response. The supplied `cwd` must match the saved working directory. History is replayed, not re-executed.
+- `session/load`: uses an exact Freehand session ID, replays saved messages, tools (with `kind`, `locations` and
+  `rawOutput`), turn-end snapshot `diff` blocks and compaction notices, emits a `usage_update` when prior usage exists,
+  binds the client's current MCP servers, and emits an `available_commands_update` and (when the session has a title)
+  `session_info_update` after the `session/load` response. The supplied `cwd` must match the saved working directory.
+  History is replayed, not re-executed.
 - `session/resume`: attaches to an existing session without replaying history (`mcpServers` is optional and defaults to
   `[]`). It enforces the same `sessionId`, `cwd`, locking and MCP refresh rules as `session/load`, then emits
   `available_commands_update`, `usage_update` (if prior usage exists) and `session_info_update` (if titled) after the
@@ -233,6 +235,35 @@ Project-local commands and skills are advertised and expanded only when the sess
   return Freehand's safe summary. Provider, authentication and network failures are classified into actionable
   JSON-RPC errors (`-32000` for authentication failures, `-32603` for rate limits, quota, server and connection errors)
   without echoing raw provider bodies, API keys, tokens, headers or private MCP URLs.
+
+## Tool calls, locations and inline diffs
+
+Freehand keeps its single `bash` tool unchanged for the model and enriches the ACP `session/update` notifications that
+clients display:
+
+- **Conservative `kind` classification**: when a `bash` command parses as a single simple command with `shlex` and
+  contains no shell operators (`|`, `;`, `&&`, `||`, `>`, `>>`, `<`, `&`, parentheses, backticks, `$(...)` or newlines)
+  and no in-place edit or execution flags:
+  - Read-only inspection commands (`cat`, `head`, `tail`, `nl`, `wc`, `ls`, `stat`, `file`, `tree`, `sed -n` without
+    `-i`/`--in-place`/`-f`) are reported with `kind: "read"`.
+  - Read-only search commands (`rg`, `grep`, `egrep`, `fgrep`, `ag`, `fd` without `-x`/`--exec`/`-X`/`--exec-batch`,
+    `find` without `-exec`/`-execdir`/`-ok`/`-delete`, and `git status`/`diff`/`log`/`show`/`grep`/`ls-files` without
+    `--output`) are reported with `kind: "search"`.
+  - Everything else (including pipelines, redirects, multi-command scripts and `sed -i`) stays `kind: "execute"`.
+- **Clickable `locations`**: command arguments that resolve strictly inside the session's `cwd` and exist as files on
+  disk are emitted in `locations` (up to 10 entries) on `tool_call` both live and during `session/load` replay, with an
+  optional 1-based `line` when clearly specified (for example `sed -n '10,20p' path` or `tail -n +15 path`). Paths
+  outside `cwd`, escaping symlinks, directories and non-existent tokens are never emitted.
+- **Structured `rawOutput`**: final `tool_call_update` notifications (live and during `session/load` replay) include
+  `rawOutput: {"output": ..., "ok": bool, "status": str}` alongside the existing text `content` item.
+- **Snapshot-backed inline `diff` blocks**: when a turn modifies files and snapshots are active, Freehand reads the
+  before/after UTF-8 text from the turn's start and end snapshot commits and emits a completed `tool_call`
+  (`kind: "edit"`, `status: "completed"`, title `"Edited <path>"` or `"Edited N files"`, `locations` inside `cwd`, and
+  `rawOutput` with the file change stats list). `content` contains ACP `diff` items (`type: "diff"`, `path`, `oldText`,
+  `newText` with `oldText: null` for created files and `newText: ""` for deleted files). Inline diffs are bounded to
+  20 files, 64 KiB per file side and 256 KiB total; binary, non-UTF-8 or over-limit files are summarized in a brief
+  text item instead of flooding stdio. Saved turn changes are replayed on `session/load` and degrade gracefully to a
+  text summary without failing the turn or reload if snapshot commits are missing or unreadable.
 
 ## Session MCP
 

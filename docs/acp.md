@@ -24,7 +24,8 @@ freehand --provider openai-chat --api-base http://localhost:8000/v1 --model loca
 ```
 
 Overrides apply to new sessions, not to global defaults or the configuration of a loaded session. A client can
-switch a session's model and reasoning effort; see **Model selection** below. Clients launched outside a terminal
+switch a session's saved connection, model, reasoning effort and automatic compaction; see **Session configuration**
+below. Clients launched outside a terminal
 may have a different `PATH` and environment; use an absolute executable path and arrange for any required API-key
 environment variable to be inherited. Do not put keys in command-line arguments.
 
@@ -94,7 +95,8 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
   `usage_update` when prior usage exists, binds the client's current MCP servers, and emits an
   `available_commands_update` after the `session/load` response. The supplied `cwd` must match the saved working
   directory. History is replayed, not re-executed.
-- `session/set_config_option` and the older `session/set_model`: switch the model or reasoning effort (below).
+- `session/set_config_option` and the older `session/set_model`: switch the saved connection, model, reasoning effort
+  or automatic compaction (below).
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
@@ -109,39 +111,58 @@ There is no session-list/fork API, remote transport, v2 preview, client filesyst
 permission-request mechanism. Commands run locally via Freehand's existing bash tool. A client must retain the
 returned ID to load a session; `freehand sessions --all` also lists the locally saved IDs.
 
-## Model selection
+## Session configuration and model selection
 
-`session/new` and `session/load` return the session's model selector in two forms: `configOptions` (current ACP)
-and `models` (the unstable models API that ACP has since removed, kept for older clients). The model list is the one
+`session/new` and `session/load` return the session's configuration options in `configOptions` (current ACP) alongside
+`models` (the unstable models API that ACP has since removed, kept for older clients). The model list is the one
 `/model` offers: the connection's saved list, otherwise the provider's model list. The session's current model is
 always included, so if the provider lists no models, that model is the only choice.
 
 ```json
 {"sessionId": "…",
  "configOptions": [
+   {"id": "connection", "name": "Connection", "type": "select", "currentValue": "work",
+    "description": "Saved provider connection used from the next turn, and for new sessions.",
+    "options": [{"value": "work", "name": "Work", "description": "openai-responses · gpt-a"},
+                {"value": "local", "name": "Local", "description": "openai-chat · local-b"}]},
    {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "gpt-a",
     "description": "Used from the next turn of this session, and for new sessions.",
     "options": [{"value": "gpt-a", "name": "gpt-a"}, {"value": "gpt-b", "name": "gpt-b"}]},
    {"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level", "type": "select",
-    "currentValue": "high", "options": [{"value": "low", "name": "low"}, {"value": "high", "name": "high"}]}],
+    "currentValue": "high", "options": [{"value": "low", "name": "low"}, {"value": "high", "name": "high"}]},
+   {"id": "compaction", "name": "Compaction", "type": "select", "currentValue": "off",
+    "description": "Automatically summarize older context when nearing the context window.",
+    "options": [{"value": "off", "name": "Off"}, {"value": "auto", "name": "Auto"}]}],
  "models": {"currentModelId": "gpt-a",
             "availableModels": [{"modelId": "gpt-a", "name": "gpt-a"}, {"modelId": "gpt-b", "name": "gpt-b"}]}}
 ```
 
-The `reasoning_effort` option is present only when the selected model's effort can be set, and lists the levels that
-model accepts.
+- `connection` (`type: "select"`): included when two or more saved connections exist in Freehand's settings (omitted
+  when only one connection is configured). Each option lists a saved connection's name, provider and default model
+  without exposing API keys, tokens, headers or private URLs. If a session runs with an unsaved connection (for
+  example from CLI overrides or a deleted profile), an extra entry represents the current session so `currentValue`
+  remains valid. Switching connections updates the session's provider settings, converts the transcript when the
+  provider API changes (such as `openai-responses` ↔ `openai-chat` ↔ `anthropic`), activates the connection globally
+  for new sessions, and refreshes the returned `model` and `reasoning_effort` options.
+- `model` (`category: "model"`, `type: "select"`): the model for this session and new sessions on the same connection.
+- `reasoning_effort` (`category: "thought_level"`, `type: "select"`): present only when the selected model's effort
+  can be set, listing the levels that model accepts.
+- `compaction` (`type: "select"`, values `"off"` and `"auto"`): always present. Toggling it updates
+  `compaction.enabled` while preserving any configured token budgets (`threshold_tokens`, `reserve_tokens`,
+  `keep_recent_tokens` and `model_overrides`).
 
-- `session/set_config_option` `{sessionId, configId: "model" | "reasoning_effort", value}` returns the complete
-  `{"configOptions": [...]}`. Switching the model can change the effort option.
+- `session/set_config_option` `{sessionId, configId: "connection" | "model" | "reasoning_effort" | "compaction", value}`
+  returns the complete `{"configOptions": [...]}`. Switching `connection` or `model` can change the `model` and
+  `reasoning_effort` options.
 - `session/set_model` `{sessionId, modelId}` returns `{}` and sends a `config_option_update` with the new options.
-- Unknown option IDs, models the list does not offer, efforts the model does not take, and boolean values are
-  rejected with `-32602`.
+- Unknown option IDs, unknown connection IDs, models the list does not offer, efforts the model does not take, invalid
+  compaction values, and boolean values are rejected with `-32602`.
 
-A switch behaves as `/model` and `/effort` do in the terminal. It is saved in the session's `config.json`, so later
-turns and `session/load` use it, and it also becomes the default for new sessions on the same connection. A switch
-that arrives during a prompt is accepted and reported as the current value, but it takes effect when that turn ends,
-because a turn does not change models halfway. Before that prompt's result, a `config_option_update` notification
-reports the options that were actually applied.
+Switches are saved in the session's `config.json`, so later turns and `session/load` use them, and also update the
+matching global default for new sessions. A switch that arrives during a prompt is accepted and reported as the
+current value, but takes effect when that turn ends (in order: connection, model, reasoning effort, compaction),
+because a turn does not change connection or model halfway. Before that prompt's result, a `config_option_update`
+notification reports the options that were actually applied.
 
 ## Slash commands and dynamic skills
 

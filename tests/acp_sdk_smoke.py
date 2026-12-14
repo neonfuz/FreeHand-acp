@@ -55,6 +55,12 @@ async def check(root: Path):
             assert hello.protocol_version == 1 and hello.agent_capabilities.load_session
             opened = await agent.new_session(cwd=str(work), mcp_servers=[])
             sid = opened.session_id
+            opt_ids = {o.root.id: o.root for o in (opened.config_options or [])}
+            assert "model" in opt_ids and "compaction" in opt_ids and "connection" not in opt_ids
+            assert opt_ids["compaction"].current_value == "off"
+            toggled = await agent.set_config_option(config_id="compaction", session_id=sid, value="auto")
+            assert {o.root.id: o.root.current_value for o in toggled.config_options}["compaction"] == "auto"
+            await agent.set_config_option(config_id="compaction", session_id=sid, value="off")
             await asyncio.wait_for(client.commands.wait(), 5)
             expected = {"compact", "undo", "diff", "status", "usage", "rename", "skills", "mcp", "help",
                         "init", "review"}

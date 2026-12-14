@@ -124,6 +124,9 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
     assert hello["agentCapabilities"]["mcpCapabilities"] == {"http": True, "sse": False}
     assert hello["agentCapabilities"]["sessionCapabilities"] == {"fork": {}, "resume": {}, "close": {}}
     assert "list" not in hello["agentCapabilities"]["sessionCapabilities"]
+    expected_steering = {"supported": True, "modes": ["steer", "queue"], "unqueue": True}
+    assert hello["agentCapabilities"]["_meta"]["steering"] == expected_steering
+    assert hello["_meta"]["steering"] == expected_steering
     try:
         from acp.schema import InitializeResponse
     except ImportError:
@@ -2156,3 +2159,342 @@ def test_changes_diff_bounds_and_missing_snapshot_degradation(tmp_path):
     assert degraded["kind"] == "edit" and degraded["status"] == "completed"
     assert [c for c in degraded["content"] if c["type"] == "diff"] == []
     assert "inline diff unavailable" in degraded["content"][0]["content"]["text"]
+
+
+def _wait_cmd(gate: str) -> str:
+    return f"printf ready; i=0; while [ ! -f {gate} ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i+1)); done; printf done"
+
+
+def _wait_ready(peer):
+    peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call_update"
+               and m["params"]["update"].get("status") == "in_progress"
+               and any(isinstance(c, dict) and "ready" in (c.get("content", {}).get("text") or "")
+                       for c in m["params"]["update"].get("content", [])))
+
+
+def test_mid_turn_steering_injects_delivers_live_chunks_and_replays(peers, tmp_path):
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    work = tmp_path / "work"
+    work.mkdir()
+    srv = FakeResponses([[call("bash", 1, command=_wait_cmd("go"))], [say("Steered reply")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(work)
+        rid = peer.prompt(sid, "initial prompt")
+        _wait_ready(peer)
+
+        # Standard ACP v1 session/prompt stays strictly single-flight while a turn runs.
+        busy = peer.response(peer.prompt(sid, "second prompt"))
+        assert busy["error"]["code"] == -32000
+
+        steered = peer.request("_session/steering", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "change course"},
+                       {"type": "image", "mimeType": "image/png", "data": png}],
+        })
+        assert steered["outcome"] == "injected" and steered["mode"] == "steer"
+        assert isinstance(steered["queueId"], str) and steered["queueId"]
+
+        (work / "go").write_text("ok")
+        result = peer.response(rid)["result"]
+        assert result["stopReason"] == "end_turn"
+        assert len(srv.requests) == 2
+
+        second_users = [i for i in srv.requests[1]["input"] if i.get("role") == "user"]
+        assert len(second_users) == 2
+        steered_parts = second_users[1]["content"]
+        assert any(p.get("type") == "input_text" and "change course" in p.get("text", "") for p in steered_parts)
+        assert any(p.get("type") == "input_image" for p in steered_parts)
+
+        live_user = updates(peer, "user_message_chunk")
+        live_texts = [u["content"]["text"] for u in live_user if u["content"]["type"] == "text"]
+        live_images = [u["content"] for u in live_user if u["content"]["type"] == "image"]
+        assert live_texts == ["change course"]
+        assert len(live_images) == 1 and live_images[0]["data"] == png
+
+        # Once delivered, unqueueing the same queueId must fail with -32000.
+        late = peer.response(peer.send("_session/unqueue", {"sessionId": sid, "queueId": steered["queueId"]}))
+        assert late["error"]["code"] == -32000
+        peer.close()
+
+        resumed = peers()
+        resumed.initialize()
+        resumed.request("session/load", {"sessionId": sid, "cwd": str(work), "mcpServers": []})
+        replayed = updates(resumed, "user_message_chunk")
+        assert [u["content"]["text"] for u in replayed if u["content"]["type"] == "text"] == [
+            "initial prompt", "change course"]
+        assert any(u["content"].get("type") == "image" and u["content"].get("data") == png for u in replayed)
+    finally:
+        srv.close()
+
+
+def test_mid_turn_queue_runs_followup_turn_and_expands_dynamic_commands(peers, tmp_path):
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    proj = tmp_path / "proj"
+    (proj / ".freehand" / "commands").mkdir(parents=True)
+    (proj / ".freehand" / "commands" / "focus.md").write_text(
+        "---\ndescription: Focus\n---\nFocus strictly on $ARGUMENTS.")
+    (proj / ".freehand" / "skills" / "deploy").mkdir(parents=True)
+    (proj / ".freehand" / "skills" / "deploy" / "SKILL.md").write_text(
+        "---\nname: deploy\ndescription: Ship release\n---\nDeploy steps")
+    srv = FakeResponses([
+        [call("bash", 1, command=_wait_cmd("go"))],
+        [say("First turn complete")],
+        [say("Queued follow-up complete")],
+    ])
+    configure(srv)
+    session.set_trust(proj, True)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(proj)
+        rid = peer.prompt(sid, "start work")
+        _wait_ready(peer)
+
+        steer_res = peer.request("_session/steering", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "/focus auth"}],
+            "_meta": {"steering": {"mode": "steer"}},
+        })
+        assert steer_res["outcome"] == "injected" and steer_res["mode"] == "steer" and steer_res["queueId"]
+
+        queue_res = peer.request("_session/steering", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "/deploy prod"},
+                       {"type": "image", "mimeType": "image/png", "data": png}],
+            "_meta": {"steering": {"mode": "queue"}},
+        })
+        assert queue_res["outcome"] == "queued" and queue_res["mode"] == "queue" and queue_res["queueId"]
+
+        (proj / "go").write_text("ok")
+        result = peer.response(rid)["result"]
+        assert result["stopReason"] == "end_turn"
+        assert result["usage"]["inputTokens"] == 1000 + 1001 + 1002
+        assert len(srv.requests) == 3
+
+        # Turn 1 step 2 saw the expanded steered command, not the deferred queued message.
+        req2_users = [i for i in srv.requests[1]["input"] if i.get("role") == "user"]
+        assert len(req2_users) == 2
+        assert "Focus strictly on auth." in req2_users[1]["content"][0]["text"]
+        assert "prod" not in json.dumps(req2_users)
+
+        # Follow-up Turn 2 ran after Turn 1 finished with the expanded /deploy skill and image.
+        req3_users = [i for i in srv.requests[2]["input"] if i.get("role") == "user"]
+        assert len(req3_users) == 3
+        followup_parts = req3_users[2]["content"]
+        assert "SKILL.md" in followup_parts[0]["text"] and "prod" in followup_parts[0]["text"]
+        assert any(p.get("type") == "input_image" for p in followup_parts)
+
+        live_user = updates(peer, "user_message_chunk")
+        live_texts = [u["content"]["text"] for u in live_user if u["content"]["type"] == "text"]
+        live_images = [u["content"] for u in live_user if u["content"]["type"] == "image"]
+        assert len(live_texts) == 2
+        assert "Focus strictly on auth." in live_texts[0]
+        assert "SKILL.md" in live_texts[1]
+        assert len(live_images) == 1 and live_images[0]["data"] == png
+        assistant_text = "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
+        assert "First turn complete" in assistant_text and "Queued follow-up complete" in assistant_text
+    finally:
+        srv.close()
+
+
+def test_unqueue_withdraws_pending_steer_and_queue_before_delivery(peers, tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    srv = FakeResponses([[call("bash", 1, command=_wait_cmd("go"))], [say("Clean finish")]])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(work)
+        rid = peer.prompt(sid, "first")
+        _wait_ready(peer)
+
+        steered = peer.request("_session/steering", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "withdraw-steer"}],
+            "_meta": {"steering": {"mode": "steer"}},
+        })
+        queued = peer.request("_session/steering", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "withdraw-queue"}],
+            "_meta": {"steering": {"mode": "queue"}},
+        })
+
+        rem1 = peer.request("_session/unqueue", {"sessionId": sid, "queueId": steered["queueId"]})
+        assert rem1 == {"removed": True, "queueId": steered["queueId"]}
+
+        rem2 = peer.request("_session/unqueue", {"sessionId": sid, "text": "withdraw-queue"})
+        assert rem2 == {"removed": True, "queueId": queued["queueId"]}
+
+        # Repeating or referencing an unknown queueId fails cleanly with -32000.
+        assert peer.response(peer.send("_session/unqueue", {
+            "sessionId": sid, "queueId": steered["queueId"],
+        }))["error"]["code"] == -32000
+        assert peer.response(peer.send("_session/unqueue", {
+            "sessionId": sid, "queueId": "no-such-id",
+        }))["error"]["code"] == -32000
+
+        (work / "go").write_text("ok")
+        assert peer.response(rid)["result"]["stopReason"] == "end_turn"
+        assert len(srv.requests) == 2
+        payload = json.dumps(srv.requests)
+        assert "withdraw-steer" not in payload and "withdraw-queue" not in payload
+        assert updates(peer, "user_message_chunk") == []
+    finally:
+        srv.close()
+
+
+def test_steering_idle_behavior_prompt_required_and_start_new_turn(peers, tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    srv = FakeResponses([
+        [call("bash", 1, command=_wait_cmd("go"))],
+        [say("Started from steering")],
+        [call("bash", 2, command=_wait_cmd("never"))],
+    ])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(work)
+
+        # Default idleBehavior and explicit promptRequired both return without calling the model.
+        assert peer.request("_session/steering", {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "idle default"}],
+        }) == {"outcome": "promptRequired"}
+        assert peer.request("_session/steering", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "idle explicit"}],
+            "_meta": {"steering": {"mode": "queue", "idleBehavior": "promptRequired"}},
+        }) == {"outcome": "promptRequired"}
+        assert not srv.requests
+
+        # idleBehavior: startNewTurn starts a normal turn and resolves with outcome + stopReason + usage.
+        rid = peer.send("_session/steering", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "start while idle"}],
+            "_meta": {"steering": {"mode": "steer", "idleBehavior": "startNewTurn"}},
+        })
+        _wait_ready(peer)
+        assert peer.response(peer.prompt(sid, "overlap"))["error"]["code"] == -32000
+        (work / "go").write_text("ok")
+        res = peer.response(rid)["result"]
+        assert res["outcome"] == "startedNewTurn" and res["stopReason"] == "end_turn"
+        assert res["usage"]["inputTokens"] == 2001
+        assert updates(peer, "user_message_chunk") == []
+
+        # Cancelling a turn started via startNewTurn resolves cleanly as cancelled.
+        cancel_rid = peer.send("_session/steering", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "cancel me"}],
+            "_meta": {"steering": {"idleBehavior": "startNewTurn"}},
+        })
+        _wait_ready(peer)
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        cancel_res = peer.response(cancel_rid)["result"]
+        assert cancel_res["outcome"] == "startedNewTurn" and cancel_res["stopReason"] == "cancelled"
+        peer.close()
+
+        # Without credentials, startNewTurn fails with -32000 just like session/prompt.
+        session.write_settings({"model": "gpt-6-sol", "session_titles": "off"})
+        unauth = peers()
+        unauth.initialize()
+        unauth_sid = unauth.new(work)
+        err = unauth.response(unauth.send("_session/steering", {
+            "sessionId": unauth_sid,
+            "prompt": [{"type": "text", "text": "no creds"}],
+            "_meta": {"steering": {"idleBehavior": "startNewTurn"}},
+        }))["error"]
+        assert err["code"] == -32000
+    finally:
+        srv.close()
+
+
+def test_steering_validation_compaction_rejection_and_cancel_cleanup(peers, tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    compact_entered, compact_release = threading.Event(), threading.Event()
+
+    def slow_compact(_):
+        compact_entered.set()
+        compact_release.wait(5)
+        return [say("compact summary")]
+
+    srv = FakeResponses([
+        [say("old context\n" + "y" * 6000)],
+        slow_compact,
+        [call("bash", 1, command=_wait_cmd("never"))],
+        [say("clean after cancel")],
+    ])
+    configure_with(srv, model="gpt-6-sol", context_window=64000,
+                   compaction={"enabled": False, "keep_recent_tokens": 100})
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(work)
+
+        # Parameter and local-command validation errors return -32602.
+        for params in (
+            {"sessionId": "unknown", "prompt": [{"type": "text", "text": "hi"}]},
+            {"sessionId": sid, "prompt": []},
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}], "_meta": "bad"},
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}], "_meta": {"steering": "bad"}},
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}], "_meta": {"steering": {"mode": "other"}}},
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}], "_meta": {"steering": {"mode": None}}},
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "hi"}],
+             "_meta": {"steering": {"idleBehavior": "invalid"}}},
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "/undo"}]},
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "/compact"}]},
+            {"sessionId": sid, "prompt": [{"type": "text", "text": "/rename title"}]},
+        ):
+            assert peer.response(peer.send("_session/steering", params))["error"]["code"] == -32602, params
+
+        for params in (
+            {"sessionId": "unknown", "queueId": "abc"},
+            {"sessionId": sid},
+            {"sessionId": sid, "queueId": ""},
+            {"sessionId": sid, "text": "   "},
+            {"sessionId": sid, "queueId": 123},
+        ):
+            assert peer.response(peer.send("_session/unqueue", params))["error"]["code"] == -32602, params
+
+        # Steering/queuing during active /compact must be rejected with -32000.
+        assert peer.response(peer.prompt(sid, "seed\n" + "x" * 12000))["result"]["stopReason"] == "end_turn"
+        compact_rid = peer.prompt(sid, "/compact")
+        assert compact_entered.wait(3)
+        during_compact = peer.response(peer.send("_session/steering", {
+            "sessionId": sid, "prompt": [{"type": "text", "text": "do not queue into compact"}],
+        }))
+        assert during_compact["error"]["code"] == -32000
+        compact_release.set()
+        assert peer.response(compact_rid)["result"]["stopReason"] == "end_turn"
+
+        # Cancelling a turn with pending steered and queued follow-ups cancels cleanly without running them.
+        run_rid = peer.prompt(sid, "long turn")
+        _wait_ready(peer)
+        assert peer.request("_session/steering", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "dropped steer"}],
+            "_meta": {"steering": {"mode": "steer"}},
+        })["outcome"] == "injected"
+        assert peer.request("_session/steering", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": "dropped queue"}],
+            "_meta": {"steering": {"mode": "queue"}},
+        })["outcome"] == "queued"
+
+        peer.send("session/cancel", {"sessionId": sid}, notification=True)
+        assert peer.response(run_rid)["result"]["stopReason"] == "cancelled"
+
+        # A subsequent prompt must run cleanly without seeing the dropped messages.
+        assert peer.response(peer.prompt(sid, "fresh turn"))["result"]["stopReason"] == "end_turn"
+        assert len(srv.requests) == 4
+        final_payload = json.dumps(srv.requests[-1])
+        assert "fresh turn" in final_payload
+        assert "dropped steer" not in final_payload and "dropped queue" not in final_payload
+    finally:
+        compact_release.set()
+        srv.close()

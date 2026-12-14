@@ -316,6 +316,50 @@ def mutate(request: dict) -> dict:
     return {"id": cid, "ok": True, "check_required": check_required}
 
 
+def resolve_session_config(cid: str, profile: dict[str, Any]) -> dict[str, Any]:
+    """Resolve a saved connection profile into the connection keys for a session's config.json."""
+    config = deepcopy(profile["config"])
+    gw = config.get("gateway")
+    gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
+    raw_model = config.get("model")
+    if not raw_model:
+        raw_model = session.DEFAULT_MODELS.get(config.get("provider") or providers.RESPONSES)
+    if not raw_model:
+        saved = profile.get("models")
+        if isinstance(saved, list) and saved and isinstance(saved[0], str) and saved[0]:
+            raw_model = saved[0]
+    if not raw_model and gw:
+        raw_model = session.DEFAULT_MODEL
+    require(bool(raw_model), "Choose a default model before using this connection.")
+    route = session.gateway_route(str(raw_model), gw) if gw else None
+    name = (route or {}).get("provider") or config.get("provider") or providers.RESPONSES
+    prov = providers.get(name)
+    resolved: dict[str, Any] = {
+        "provider": name,
+        "model": str(raw_model),
+        "reasoning_effort": session.DEFAULT_CONFIG["reasoning_effort"],
+        "auth": "auto",
+        "api_key_env": None,
+    }
+    if prov.api_base:
+        resolved["api_base"] = prov.api_base
+    resolved.update({k: v for k, v in config.items() if k in session.CONNECTION_SETTINGS})
+    resolved.update(route or {})
+    resolved["model"] = str(raw_model)
+    resolved["provider"] = name
+    resolved["gateway"] = gw
+    resolved["connection_id"] = cid
+    resolved["model_defaults"] = {k: resolved.get(k) for k in
+                                  ("reasoning_effort", "context_window", "max_output_tokens",
+                                   "request_extra", "service_tier")}
+    resolved.update(session.model_changes(resolved, resolved["model"]))
+    resolved.setdefault("context_window", session.context_window(resolved["model"]))
+    resolved["reasoning_effort"] = session.fit_effort(resolved.get("reasoning_effort"),
+                                                      session.model_efforts(resolved))
+    resolved["api_key_env"] = providers.key_env(resolved, providers.get(resolved.get("provider")))
+    return resolved
+
+
 def picker_config(cid: str | None, cwd: Path) -> dict:
     """The config a new session would get were *cid* active: the models route answers what a saved connection's
     picker shows without activating it. The active connection's gateway and overrides must not leak into it."""

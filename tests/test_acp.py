@@ -1210,3 +1210,263 @@ def test_dynamic_command_expansion_and_passthrough(peers, tmp_path):
             assert last_user(srv.requests[idx])[0]["text"] == raw
     finally:
         srv.close()
+
+
+def assert_valid_config_options(opts):
+    assert isinstance(opts, list) and opts
+    seen_ids = set()
+    for opt in opts:
+        assert set(opt) <= {"id", "name", "type", "currentValue", "options", "category", "description", "_meta"}
+        assert opt["type"] == "select"
+        assert isinstance(opt["id"], str) and opt["id"] and opt["id"] not in seen_ids
+        seen_ids.add(opt["id"])
+        assert isinstance(opt["name"], str) and opt["name"]
+        assert isinstance(opt["currentValue"], str) and opt["currentValue"]
+        assert isinstance(opt["options"], list) and opt["options"]
+        values = []
+        for choice in opt["options"]:
+            assert set(choice) <= {"value", "name", "description", "_meta"}
+            assert isinstance(choice["value"], str) and choice["value"]
+            assert isinstance(choice["name"], str) and choice["name"]
+            values.append(choice["value"])
+        assert opt["currentValue"] in values, (opt["id"], opt["currentValue"], values)
+    try:
+        from acp.schema import ConfigOptionUpdate, SetSessionConfigOptionResponse
+    except ImportError:
+        return
+    SetSessionConfigOptionResponse.model_validate({"configOptions": opts})
+    ConfigOptionUpdate.model_validate({"sessionUpdate": "config_option_update", "configOptions": opts})
+
+
+def test_compaction_config_option_toggles_preserves_budgets_defers_mid_turn_and_persists(peers, tmp_path):
+    budgets = {"enabled": False, "threshold_tokens": 50000, "reserve_tokens": 8000, "keep_recent_tokens": 12000,
+               "model_overrides": {"openai-responses/offline": {"threshold_tokens": 30000}}}
+    srv = FakeResponses([[call("bash", 1, command="sleep 1; printf slept")], [say("done")]])
+    configure_with(srv, compaction=budgets)
+    try:
+        peer = peers()
+        peer.initialize()
+        made = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        sid = made["sessionId"]
+        assert_valid_config_options(made["configOptions"])
+        opts = options(made)
+        assert "connection" not in opts
+        assert opts["compaction"]["type"] == "select" and opts["compaction"]["currentValue"] == "off"
+        assert opts["compaction"]["options"] == [{"value": "off", "name": "Off"}, {"value": "auto", "name": "Auto"}]
+
+        # Invalid values (and unknown connection when only 1 connection exists) reject with -32602.
+        for params in (
+                {"sessionId": sid, "configId": "compaction", "value": "on"},
+                {"sessionId": sid, "configId": "compaction", "value": ""},
+                {"sessionId": sid, "configId": "compaction", "value": True, "type": "boolean"},
+                {"sessionId": sid, "configId": "connection", "value": "current"}):
+            assert peer.response(peer.send("session/set_config_option", params))["error"]["code"] == -32602, params
+
+        # Toggle off -> auto preserves all budget keys and model_overrides in session & global settings.
+        turned_on = peer.request("session/set_config_option",
+                                 {"sessionId": sid, "configId": "compaction", "value": "auto"})
+        assert_valid_config_options(turned_on["configOptions"])
+        assert options(turned_on)["compaction"]["currentValue"] == "auto"
+        expected_on = {**budgets, "enabled": True}
+        assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["compaction"] == expected_on
+        assert session.read_settings()["compaction"] == expected_on
+
+        # Mid-turn deferral: toggle auto -> off while a turn runs.
+        running = peer.prompt(sid, "run")
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+        deferred = peer.request("session/set_config_option",
+                                {"sessionId": sid, "configId": "compaction", "value": "off"})
+        assert_valid_config_options(deferred["configOptions"])
+        assert options(deferred)["compaction"]["currentValue"] == "off"
+        assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["compaction"]["enabled"] is True
+        assert peer.response(running)["result"]["stopReason"] == "end_turn"
+        upd = updates(peer, "config_option_update")[-1]
+        assert_valid_config_options(upd["configOptions"])
+        assert options(upd)["compaction"]["currentValue"] == "off"
+        expected_off = {**budgets, "enabled": False}
+        assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["compaction"] == expected_off
+
+        # Toggle back to auto and verify persistence across session/load.
+        peer.request("session/set_config_option", {"sessionId": sid, "configId": "compaction", "value": "auto"})
+        peer.close()
+
+        resumed = peers()
+        resumed.initialize()
+        loaded = resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert_valid_config_options(loaded["configOptions"])
+        assert options(loaded)["compaction"]["currentValue"] == "auto"
+        assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["compaction"] == expected_on
+    finally:
+        srv.close()
+
+
+def test_connection_config_option_switches_providers_refreshes_options_defers_and_persists(peers, tmp_path):
+    from fake_providers import FakeChat
+    resp_srv = FakeResponses([[say("from responses")],
+                              [call("bash", 1, command="sleep 1; printf mid")],
+                              [say("responses done")],
+                              [say("back on responses")]])
+    resp_srv.models = ["resp-a", "resp-b"]
+    chat_srv = FakeChat([{"content": "from chat"}, {"content": "after deferred switch"}, {"content": "after load"}])
+    try:
+        session.write_settings({
+            "active_connection": "resp",
+            "provider": "openai-responses",
+            "api_base": resp_srv.url,
+            "api_key_env": "ACP_TEST_KEY",
+            "model": "resp-a",
+            "reasoning_effort": "low",
+            "session_titles": "off",
+            "connections": {
+                "resp": {
+                    "name": "Responses Server",
+                    "config": {"provider": "openai-responses", "api_base": resp_srv.url,
+                               "api_key_env": "ACP_TEST_KEY", "model": "resp-a", "reasoning_effort": "low"},
+                },
+                "chat": {
+                    "name": "Chat Server",
+                    "config": {"provider": "openai-chat", "api_base": chat_srv.url,
+                               "auth": "none", "model": "chat-a", "reasoning_effort": "high"},
+                    "models": ["chat-a", "chat-b"],
+                },
+            },
+        })
+        peer = peers()
+        peer.initialize()
+        made = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        sid = made["sessionId"]
+        assert_valid_config_options(made["configOptions"])
+        opts = options(made)
+        assert opts["connection"]["currentValue"] == "resp"
+        assert [c["value"] for c in opts["connection"]["options"]] == ["resp", "chat"]
+        assert opts["model"]["currentValue"] == "resp-a"
+        assert [c["value"] for c in opts["model"]["options"]] == ["resp-a", "resp-b"]
+        assert opts["reasoning_effort"]["currentValue"] == "low"
+        # Labels and descriptions must never expose API key variable names, credentials, or URLs.
+        serialized = json.dumps(opts["connection"])
+        for sensitive in ("ACP_TEST_KEY", "offline-test", resp_srv.url, chat_srv.url):
+            assert sensitive not in serialized
+
+        # Unknown connection ID rejects with -32602.
+        bad = peer.response(peer.send("session/set_config_option",
+                                      {"sessionId": sid, "configId": "connection", "value": "no-such-conn"}))
+        assert bad["error"]["code"] == -32602
+
+        # Run a turn on Responses, then switch cross-provider to Chat Completions.
+        assert peer.response(peer.prompt(sid, "hello responses"))["result"]["stopReason"] == "end_turn"
+        assert len(resp_srv.requests) == 1 and resp_srv.requests[0]["model"] == "resp-a"
+
+        switched = peer.request("session/set_config_option",
+                                {"sessionId": sid, "configId": "connection", "value": "chat"})
+        assert_valid_config_options(switched["configOptions"])
+        sopts = options(switched)
+        assert sopts["connection"]["currentValue"] == "chat"
+        assert sopts["model"]["currentValue"] == "chat-a"
+        assert [c["value"] for c in sopts["model"]["options"]] == ["chat-a", "chat-b"]
+        assert sopts["reasoning_effort"]["currentValue"] == "high"
+        # Global settings activated the new connection so new sessions inherit it.
+        assert session.read_settings()["active_connection"] == "chat"
+        inherited = peer.request("session/new", {"cwd": str(tmp_path), "mcpServers": []})
+        assert options(inherited)["connection"]["currentValue"] == "chat"
+        assert options(inherited)["model"]["currentValue"] == "chat-a"
+
+        # Next prompt on the switched session hits FakeChat with the converted transcript!
+        assert peer.response(peer.prompt(sid, "hello chat"))["result"]["stopReason"] == "end_turn"
+        assert len(chat_srv.requests) == 1 and chat_srv.requests[0]["model"] == "chat-a"
+        assert any("hello responses" in str(m.get("content")) for m in chat_srv.requests[0]["messages"])
+
+        # Switch back to Responses and test mid-turn deferral: connection -> model -> reasoning_effort order.
+        peer.request("session/set_config_option", {"sessionId": sid, "configId": "connection", "value": "resp"})
+        running = peer.prompt(sid, "run mid-turn")
+        peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+
+        mid_conn = peer.request("session/set_config_option",
+                                {"sessionId": sid, "configId": "connection", "value": "chat"})
+        assert_valid_config_options(mid_conn["configOptions"])
+        assert options(mid_conn)["connection"]["currentValue"] == "chat"
+        assert options(mid_conn)["model"]["currentValue"] == "chat-a"
+        assert [c["value"] for c in options(mid_conn)["model"]["options"]] == ["chat-a", "chat-b"]
+        # Session config on disk still uses resp until the turn finishes.
+        assert json.loads((session.sessions_dir() / sid / "config.json").read_text())["provider"] == "openai-responses"
+
+        # Queue a model and effort on the pending chat connection while the turn is still running.
+        mid_model = peer.request("session/set_config_option",
+                                 {"sessionId": sid, "configId": "model", "value": "chat-b"})
+        assert options(mid_model)["model"]["currentValue"] == "chat-b"
+        mid_effort = peer.request("session/set_config_option",
+                                  {"sessionId": sid, "configId": "reasoning_effort", "value": "medium"})
+        assert options(mid_effort)["reasoning_effort"]["currentValue"] == "medium"
+
+        assert peer.response(running)["result"]["stopReason"] == "end_turn"
+        # Running turn stayed on Responses; turn end emitted config_option_update with applied chat + chat-b + medium.
+        assert len(resp_srv.requests) == 3
+        upd = updates(peer, "config_option_update")[-1]
+        assert_valid_config_options(upd["configOptions"])
+        uopts = options(upd)
+        assert uopts["connection"]["currentValue"] == "chat"
+        assert uopts["model"]["currentValue"] == "chat-b"
+        assert uopts["reasoning_effort"]["currentValue"] == "medium"
+
+        assert peer.response(peer.prompt(sid, "after defer"))["result"]["stopReason"] == "end_turn"
+        assert len(chat_srv.requests) == 2 and chat_srv.requests[1]["model"] == "chat-b"
+        peer.close()
+
+        # Reload session and verify switched connection & model persist.
+        resumed = peers()
+        resumed.initialize()
+        loaded = resumed.request("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        assert_valid_config_options(loaded["configOptions"])
+        lopts = options(loaded)
+        assert lopts["connection"]["currentValue"] == "chat"
+        assert lopts["model"]["currentValue"] == "chat-b"
+        assert lopts["reasoning_effort"]["currentValue"] == "medium"
+        assert resumed.response(resumed.prompt(sid, "loaded turn"))["result"]["stopReason"] == "end_turn"
+        assert len(chat_srv.requests) == 3 and chat_srv.requests[2]["model"] == "chat-b"
+    finally:
+        resp_srv.close()
+        chat_srv.close()
+
+
+def test_connection_config_option_handles_unsaved_active_session_config(peers, tmp_path):
+    srv_a = FakeResponses([])
+    srv_b = FakeResponses([])
+    srv_custom = FakeResponses([])
+    try:
+        session.write_settings({
+            "active_connection": "a",
+            "provider": "openai-responses",
+            "api_base": srv_a.url,
+            "api_key_env": "ACP_TEST_KEY",
+            "model": "model-a",
+            "session_titles": "off",
+            "connections": {
+                "a": {"name": "Conn A", "config": {"provider": "openai-responses", "api_base": srv_a.url,
+                                                   "api_key_env": "ACP_TEST_KEY", "model": "model-a"}},
+                "b": {"name": "Conn B", "config": {"provider": "openai-responses", "api_base": srv_b.url,
+                                                   "api_key_env": "ACP_TEST_KEY", "model": "model-b"}},
+            },
+        })
+        # Create a session whose config points at an unsaved endpoint (e.g. a deleted profile or CLI override).
+        sdir = session.create(tmp_path, interactive=True,
+                              overrides={"api_base": srv_custom.url, "model": "custom-m"})
+        peer = peers()
+        peer.initialize()
+        loaded = peer.request("session/load", {"sessionId": sdir.name, "cwd": str(tmp_path), "mcpServers": []})
+        assert_valid_config_options(loaded["configOptions"])
+        conn_opt = options(loaded)["connection"]
+        assert conn_opt["currentValue"] == "_session"
+        assert [c["value"] for c in conn_opt["options"]] == ["_session", "a", "b"]
+        # Re-selecting the synthetic current entry is a no-op; switching to saved "b" replaces it cleanly.
+        noop = peer.request("session/set_config_option",
+                            {"sessionId": sdir.name, "configId": "connection", "value": "_session"})
+        assert options(noop)["connection"]["currentValue"] == "_session"
+        switched = peer.request("session/set_config_option",
+                                {"sessionId": sdir.name, "configId": "connection", "value": "b"})
+        assert_valid_config_options(switched["configOptions"])
+        assert options(switched)["connection"]["currentValue"] == "b"
+        assert [c["value"] for c in options(switched)["connection"]["options"]] == ["a", "b"]
+        assert options(switched)["model"]["currentValue"] == "model-b"
+    finally:
+        srv_a.close()
+        srv_b.close()
+        srv_custom.close()

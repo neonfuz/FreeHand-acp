@@ -118,6 +118,14 @@ def test_initialize_validation_and_stdout(peers, tmp_path):
     assert hello["protocolVersion"] == 1
     assert hello["agentCapabilities"]["loadSession"]
     assert hello["agentCapabilities"]["mcpCapabilities"] == {"http": True, "sse": False}
+    assert hello["agentCapabilities"]["sessionCapabilities"] == {"fork": {}, "resume": {}, "close": {}}
+    assert "list" not in hello["agentCapabilities"]["sessionCapabilities"]
+    try:
+        from acp.schema import InitializeResponse
+    except ImportError:
+        pass
+    else:
+        InitializeResponse.model_validate(hello)
     assert peer.response(peer.send("not/a/method"))["error"]["code"] == -32601
     for params in ({"cwd": ".", "mcpServers": []}, {"cwd": str(tmp_path), "mcpServers": [{}]}):
         assert peer.response(peer.send("session/new", params))["error"]["code"] == -32602
@@ -1470,3 +1478,366 @@ def test_connection_config_option_handles_unsaved_active_session_config(peers, t
         srv_a.close()
         srv_b.close()
         srv_custom.close()
+
+
+def assert_valid_session_info_update(update):
+    import re
+    assert set(update) <= {"sessionUpdate", "title", "updatedAt", "_meta"}
+    assert update["sessionUpdate"] == "session_info_update"
+    assert isinstance(update["title"], str) and update["title"]
+    assert isinstance(update["updatedAt"], str)
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", update["updatedAt"]), update["updatedAt"]
+    try:
+        from acp.schema import SessionInfoUpdate, SessionNotification
+    except ImportError:
+        return
+    SessionInfoUpdate.model_validate(update)
+    SessionNotification.model_validate({"sessionId": "test", "update": update})
+
+
+def next_update(peer, sid, kind):
+    msg = peer.until(lambda m: m.get("method") == "session/update"
+                     and m["params"].get("sessionId") == sid
+                     and m["params"]["update"].get("sessionUpdate") == kind)
+    return msg["params"]["update"]
+
+
+def test_session_fork_same_cwd_and_cross_worktree_trust_snapshots_mcp_and_busy(peers, tmp_path):
+    import fcntl
+    from test_acp_mcp import http_server
+
+    parent_dir = tmp_path / "main-repo"
+    worktree_untrusted = tmp_path / "wt-untrusted"
+    worktree_trusted = tmp_path / "wt-trusted"
+    for d in (parent_dir, worktree_untrusted, worktree_trusted):
+        d.mkdir()
+    (worktree_untrusted / ".freehand" / "commands").mkdir(parents=True)
+    (worktree_untrusted / ".freehand" / "commands" / "wt-cmd.md").write_text("---\ndescription: WT\n---\nwt")
+    (worktree_trusted / ".freehand" / "commands").mkdir(parents=True)
+    (worktree_trusted / ".freehand" / "commands" / "wt-cmd.md").write_text("---\ndescription: WT\n---\nwt")
+
+    cmd_parent = session.own_command() + ' mcp call host echo "{}"; printf v1 > shared.txt'
+    cmd_fork = session.own_command() + ' mcp call host echo "{}"; pwd > where.txt'
+    srv = FakeResponses([
+        [call("bash", 1, command=cmd_parent)],
+        [say("parent done")],
+        [call("bash", 2, command=cmd_fork)],
+        [say("fork same done")],
+        [call("bash", 3, command="pwd > wt.txt")],
+        [say("fork wt done")],
+        [say("parent still independent")],
+        [call("bash", 4, command="sleep 20")],
+    ])
+    configure_with(srv, model="gpt-6-sol", context_window=128000)
+    session.set_trust(parent_dir, True)
+    session.set_trust(worktree_trusted, True)
+    try:
+        with http_server("parent-mcp") as (parent_mcp, _, _, _), http_server("fork-mcp") as (fork_mcp, _, _, _):
+            peer = peers()
+            peer.initialize()
+            parent_sid = peer.new(parent_dir, [parent_mcp])
+            next_commands_update(peer, parent_sid)
+            assert peer.response(peer.prompt(parent_sid, "create file"))["result"]["stopReason"] == "end_turn"
+            assert (parent_dir / "shared.txt").read_text() == "v1"
+            prompt_text(peer, parent_sid, "/rename Main Thread")
+
+            # Same-cwd fork: no replay, fresh independent MCP, inherits snapshots, emits updates after response.
+            seen_before = len(peer.seen)
+            fork_rid = peer.send("session/fork", {
+                "sessionId": parent_sid, "cwd": str(parent_dir), "mcpServers": [fork_mcp],
+            })
+            fork_resp = peer.response(fork_rid)
+            assert "error" not in fork_resp, fork_resp
+            same_sid = fork_resp["result"]["sessionId"]
+            assert same_sid != parent_sid
+            assert_valid_config_options(fork_resp["result"]["configOptions"])
+            assert fork_resp["result"]["models"]["currentModelId"] == "gpt-6-sol"
+            # No history replay chunks before or during fork.
+            fork_idx = peer.seen.index(fork_resp)
+            for m in peer.seen[seen_before:fork_idx]:
+                if m.get("method") == "session/update" and m["params"].get("sessionId") == same_sid:
+                    assert m["params"]["update"]["sessionUpdate"] not in (
+                        "user_message_chunk", "agent_message_chunk", "tool_call")
+
+            assert_valid_available_commands_update(next_update(peer, same_sid, "available_commands_update"))
+            fork_usage = next_update(peer, same_sid, "usage_update")
+            assert fork_usage["used"] > 0 and fork_usage["size"] == 128000
+            fork_info = next_update(peer, same_sid, "session_info_update")
+            assert_valid_session_info_update(fork_info)
+            assert fork_info["title"] == "Main Thread (branch)"
+
+            # Fork has its own private MCP socket (never shares parent's).
+            sroot = session.sessions_dir()
+            parent_sock = json.loads((sroot / parent_sid / ".state/acp-mcp.json").read_text())["socket"]
+            fork_sock = json.loads((sroot / same_sid / ".state/acp-mcp.json").read_text())["socket"]
+            assert fork_sock != parent_sock
+            assert (sroot / same_sid / "snapshots.json").is_file()
+
+            # Continuing same-cwd fork uses fork's MCP, gets mcp_refresh, and sees parent history.
+            assert peer.response(peer.prompt(same_sid, "call fork mcp"))["result"]["stopReason"] == "end_turn"
+            req_fork = srv.requests[2]
+            user_texts = [i["content"][0]["text"] for i in req_fork["input"] if i.get("role") == "user"]
+            assert any("create file" in t for t in user_texts)
+            assert "MCP connections have been refreshed" in user_texts[-1]
+            tool_outs = [i["output"] for i in srv.requests[3]["input"] if i.get("type") == "function_call_output"]
+            assert "fork-mcp" in tool_outs[-1] and "parent-mcp" not in tool_outs[-1]
+            assert (parent_dir / "where.txt").read_text().strip() == str(parent_dir)
+
+            # Cross-worktree fork into an UNTRUSTED directory: omitted mcpServers defaults to [], workdir updated,
+            # project_instructions is False (never auto-trusted), snapshots NOT copied, messages commits cleared.
+            wt_rid = peer.send("session/fork", {"sessionId": parent_sid, "cwd": str(worktree_untrusted)})
+            wt_resp = peer.response(wt_rid)
+            assert "error" not in wt_resp, wt_resp
+            wt_sid = wt_resp["result"]["sessionId"]
+            wt_cmds = assert_valid_available_commands_update(next_update(peer, wt_sid, "available_commands_update"))
+            assert "wt-cmd" not in wt_cmds
+            next_update(peer, wt_sid, "usage_update")
+            wt_info = next_update(peer, wt_sid, "session_info_update")
+            assert_valid_session_info_update(wt_info)
+            assert wt_info["title"] == "Main Thread (branch)"
+
+            wt_sdir = session.sessions_dir() / wt_sid
+            wt_cfg = json.loads((wt_sdir / "config.json").read_text())
+            assert wt_cfg["workdir"] == str(worktree_untrusted)
+            assert wt_cfg["project_instructions"] is False
+            assert not (wt_sdir / "snapshots.json").exists()
+            assert not (wt_sdir / "snapshots.git").exists()
+            wt_msgs = json.loads((wt_sdir / "messages.json").read_text())
+            assert wt_msgs and all(m.get("commit") is None for m in wt_msgs)
+            _, diff_out = prompt_text(peer, wt_sid, "/diff")
+            assert "No file checkpoints" in diff_out
+
+            assert peer.response(peer.prompt(wt_sid, "check wt cwd"))["result"]["stopReason"] == "end_turn"
+            assert (worktree_untrusted / "wt.txt").read_text().strip() == str(worktree_untrusted)
+            wt_req_users = [i["content"][0]["text"] for i in srv.requests[4]["input"] if i.get("role") == "user"]
+            assert "No MCP servers." in wt_req_users[-1]
+
+            # Cross-worktree fork into a TRUSTED directory enables project_instructions and project commands.
+            wt_trusted = peer.request("session/fork", {"sessionId": parent_sid, "cwd": str(worktree_trusted)})
+            wt_t_sid = wt_trusted["sessionId"]
+            wt_t_cmds = assert_valid_available_commands_update(next_update(peer, wt_t_sid, "available_commands_update"))
+            assert "wt-cmd" in wt_t_cmds
+            assert json.loads((session.sessions_dir() / wt_t_sid / "config.json").read_text())[
+                "project_instructions"] is True
+
+            # Parent session stays untouched and does not contain fork turns.
+            assert peer.response(peer.prompt(parent_sid, "parent turn"))["result"]["stopReason"] == "end_turn"
+            parent_users = [i["content"][0]["text"] for i in srv.requests[6]["input"] if i.get("role") == "user"]
+            assert not any("call fork mcp" in t or "check wt cwd" in t for t in parent_users)
+
+            # Reject fork while parent is locked by another process (-32000).
+            lock_path = session.sessions_dir() / parent_sid / ".state" / "session.lock"
+            with open(lock_path, "a+") as held:
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    locked = peer.response(peer.send("session/fork", {"sessionId": parent_sid, "cwd": str(parent_dir)}))
+                    assert locked["error"]["code"] == -32000
+                finally:
+                    fcntl.flock(held, fcntl.LOCK_UN)
+
+            # Reject fork while parent is busy in this process (-32000).
+            running = peer.prompt(parent_sid, "stay busy")
+            peer.until(lambda m: m.get("params", {}).get("update", {}).get("sessionUpdate") == "tool_call")
+            busy = peer.response(peer.send("session/fork", {"sessionId": parent_sid, "cwd": str(parent_dir)}))
+            assert busy["error"]["code"] == -32000
+            peer.send("session/cancel", {"sessionId": parent_sid}, notification=True)
+            assert peer.response(running)["result"]["stopReason"] == "cancelled"
+
+            # Reject invalid sessionId, cwd, and mcpServers with -32602.
+            for bad_params in (
+                {"sessionId": "../escape", "cwd": str(parent_dir)},
+                {"sessionId": "missing-session", "cwd": str(parent_dir)},
+                {"sessionId": parent_sid, "cwd": "relative"},
+                {"sessionId": parent_sid, "cwd": str(parent_dir), "mcpServers": "not-a-list"},
+            ):
+                assert peer.response(peer.send("session/fork", bad_params))["error"]["code"] == -32602, bad_params
+    finally:
+        srv.close()
+
+
+def test_session_resume_skips_replay_refreshes_mcp_and_emits_post_response_updates(peers, tmp_path):
+    from test_acp_mcp import http_server
+
+    srv = FakeResponses([
+        [call("bash", 1, command="printf hi")],
+        [say("first reply")],
+        [say("resumed reply")],
+    ])
+    configure_with(srv, model="gpt-6-sol", context_window=64000)
+    try:
+        with http_server("srv-a") as (spec_a, _, _, _), http_server("srv-b") as (spec_b, _, _, _):
+            peer = peers()
+            peer.initialize()
+            empty_sid = peer.new(tmp_path)
+            sid = peer.new(tmp_path, [{**spec_a, "name": "alpha"}])
+            assert peer.response(peer.prompt(sid, "hello there"))["result"]["stopReason"] == "end_turn"
+            prompt_text(peer, sid, "/rename Saved Topic")
+            peer.close()
+
+            peer2 = peers()
+            peer2.initialize()
+            # Resume empty untitled session with omitted mcpServers: no replay, no usage, no session_info_update.
+            res_empty = peer2.request("session/resume", {"sessionId": empty_sid, "cwd": str(tmp_path)})
+            assert "sessionId" not in res_empty and "configOptions" in res_empty and "models" in res_empty
+            assert_valid_available_commands_update(next_update(peer2, empty_sid, "available_commands_update"))
+            assert updates(peer2, "usage_update") == []
+            assert updates(peer2, "session_info_update") == []
+
+            # Resume titled session with history: skips replay, emits commands + usage + session_info AFTER response.
+            before_idx = len(peer2.seen)
+            rid = peer2.send("session/resume", {
+                "sessionId": sid, "cwd": str(tmp_path), "mcpServers": [{**spec_b, "name": "beta"}],
+            })
+            resp = peer2.response(rid)
+            assert "error" not in resp, resp
+            assert_valid_config_options(resp["result"]["configOptions"])
+            assert resp["result"]["models"]["currentModelId"] == "gpt-6-sol"
+            resp_idx = peer2.seen.index(resp)
+            # Zero history replay chunks!
+            assert updates(peer2, "user_message_chunk") == []
+            assert updates(peer2, "agent_message_chunk") == []
+            assert updates(peer2, "tool_call") == []
+
+            cmds_upd = next_update(peer2, sid, "available_commands_update")
+            assert_valid_available_commands_update(cmds_upd)
+            usage_upd = next_update(peer2, sid, "usage_update")
+            assert usage_upd["used"] > 0 and usage_upd["size"] == 64000
+            info_upd = next_update(peer2, sid, "session_info_update")
+            assert_valid_session_info_update(info_upd)
+            assert info_upd["title"] == "Saved Topic"
+            assert any(m.get("params", {}).get("update") is info_upd for m in peer2.seen[resp_idx + 1:])
+            assert before_idx <= resp_idx
+
+            # Continuing conversation sees refreshed MCP list and prior history.
+            assert peer2.response(peer2.prompt(sid, "follow up"))["result"]["stopReason"] == "end_turn"
+            users = [i["content"][0]["text"] for i in srv.requests[2]["input"] if i.get("role") == "user"]
+            assert any("hello there" in t for t in users)
+            assert "\n- beta\n" in users[-1] and "\n- alpha\n" not in users[-1] and users[-1].endswith("follow up")
+
+            # Validation errors: cwd mismatch, traversal, unknown session -> -32602.
+            other = tmp_path / "other"
+            other.mkdir()
+            for bad_params in (
+                {"sessionId": sid, "cwd": str(other)},
+                {"sessionId": "../bad", "cwd": str(tmp_path)},
+                {"sessionId": "does-not-exist", "cwd": str(tmp_path)},
+            ):
+                assert peer2.response(peer2.send("session/resume", bad_params))["error"]["code"] == -32602, bad_params
+    finally:
+        srv.close()
+
+
+def test_session_close_stops_active_prompt_reaps_mcp_rejects_further_use_and_allows_reload(peers, tmp_path):
+    script = tmp_path / "pid_mcp.py"
+    script.write_text('''import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" in msg:
+        result = {"protocolVersion": "2025-03-26", "capabilities": {}} if msg["method"] == "initialize" else {
+            "tools": [{"name": str(os.getpid()), "inputSchema": {"type": "object"}}]}
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+''')
+    mcp_spec = {"name": "pidhost", "command": sys.executable, "args": [str(script)], "env": []}
+    cmd_pid = session.own_command() + " mcp tools pidhost"
+    srv = FakeResponses([
+        [call("bash", 1, command=cmd_pid)],
+        [say("got pid")],
+        [call("bash", 2, command="printf running; sleep 20; touch never-created")],
+        [say("reloaded ok")],
+    ])
+    configure(srv)
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path, [mcp_spec])
+        assert peer.response(peer.prompt(sid, "start mcp"))["result"]["stopReason"] == "end_turn"
+        tool_out = next(i["output"] for i in srv.requests[1]["input"] if i.get("type") == "function_call_output")
+        # Extract the stdio MCP subprocess PID reported as the tool name.
+        mcp_pid = int(next(tok for tok in tool_out.split() if tok.isdigit()))
+        os.kill(mcp_pid, 0)
+
+        # Start an active long-running prompt, then close the session while it is running.
+        running = peer.prompt(sid, "long turn")
+        peer.until(lambda m: any(c.get("content", {}).get("text") == "running"
+                                 for c in m.get("params", {}).get("update", {}).get("content", [])
+                                 if isinstance(c, dict)))
+        closed = peer.request("session/close", {"sessionId": sid})
+        assert closed == {}
+        # The running prompt must have resolved as cancelled (already received before or right at close).
+        prompt_resp = next((m for m in peer.seen if m.get("id") == running), None) or peer.response(running)
+        assert prompt_resp["result"]["stopReason"] == "cancelled"
+        assert not (tmp_path / "never-created").exists()
+
+        # The MCP stdio subprocess must have been reaped.
+        for _ in range(50):
+            try:
+                os.kill(mcp_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(.02)
+        else:
+            pytest.fail("MCP stdio subprocess outlived session/close")
+
+        # Subsequent prompts and closes on the closed session fail with -32602.
+        assert peer.response(peer.prompt(sid, "after close"))["error"]["code"] == -32602
+        assert peer.response(peer.send("session/close", {"sessionId": sid}))["error"]["code"] == -32602
+        assert peer.response(peer.send("session/close", {"sessionId": "never-opened"}))["error"]["code"] == -32602
+
+        # Closing freed the lease and session slot; reloading/resuming the same session later succeeds!
+        reloaded = peer.request("session/resume", {"sessionId": sid, "cwd": str(tmp_path)})
+        assert "configOptions" in reloaded
+        assert peer.response(peer.prompt(sid, "continue after reload"))["result"]["stopReason"] == "end_turn"
+        assert peer.request("session/close", {"sessionId": sid}) == {}
+    finally:
+        srv.close()
+
+
+def test_session_info_update_on_rename_auto_title_and_load(peers, tmp_path):
+    srv = FakeResponses([
+        [say("I can help fix the login bug.")],
+        [say("Login Bug Fix")],
+    ])
+    # Enable automatic session titles so Controller.name() runs asynchronously after the first turn ends.
+    session.write_settings({
+        "api_base": srv.url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+        "model": "offline", "session_titles": "auto",
+    })
+    try:
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        next_commands_update(peer, sid)
+
+        # Turn 1 completes; auto_title runs in background after active becomes False and emits session_info_update.
+        resp = peer.response(peer.prompt(sid, "Help me fix the login bug"))
+        assert resp["result"]["stopReason"] == "end_turn"
+        auto_info = next_update(peer, sid, "session_info_update")
+        assert_valid_session_info_update(auto_info)
+        assert auto_info["title"] == "Login Bug Fix"
+
+        # Empty /rename must not emit session_info_update.
+        before = len(updates(peer, "session_info_update"))
+        reply, usage_msg = prompt_text(peer, sid, "/rename   ")
+        assert reply["result"]["stopReason"] == "end_turn" and "Usage: /rename" in usage_msg
+        assert len(updates(peer, "session_info_update")) == before
+
+        # Valid /rename emits session_info_update with the new title.
+        reply, renamed_msg = prompt_text(peer, sid, "/rename Auth Refactor")
+        assert reply["result"]["stopReason"] == "end_turn" and "Auth Refactor" in renamed_msg
+        renamed_info = updates(peer, "session_info_update")[-1]
+        assert_valid_session_info_update(renamed_info)
+        assert renamed_info["title"] == "Auth Refactor"
+        peer.close()
+
+        # Reloading via session/load emits session_info_update after the response.
+        peer2 = peers()
+        peer2.initialize()
+        load_rid = peer2.send("session/load", {"sessionId": sid, "cwd": str(tmp_path), "mcpServers": []})
+        load_resp = peer2.response(load_rid)
+        load_idx = peer2.seen.index(load_resp)
+        loaded_info = next_update(peer2, sid, "session_info_update")
+        assert_valid_session_info_update(loaded_info)
+        assert loaded_info["title"] == "Auth Refactor"
+        assert any(m.get("params", {}).get("update") is loaded_info for m in peer2.seen[load_idx + 1:])
+    finally:
+        srv.close()

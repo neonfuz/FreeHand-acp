@@ -82,7 +82,8 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 ## Supported protocol surface
 
 - `initialize`: negotiates protocol version 1 and declares only implemented capabilities, including
-  `sessionCapabilities` (`fork`, `resume`, `close`).
+  `sessionCapabilities` (`fork`, `resume`, `close`) and `_meta.steering` (on both `agentCapabilities._meta` and the
+  top-level response `_meta`).
 - `session/new`: creates a normal Freehand session in an existing absolute `cwd`, then emits an
   `available_commands_update` notification listing the session's slash commands and skills.
 - `session/prompt`: handles built-in slash commands, expands dynamic commands and skills, or starts a model turn that
@@ -117,14 +118,17 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 - `session_info_update`: emitted as a `session/update` notification with `title` and ISO-8601 UTC `updatedAt` when
   background automatic titling finishes, when `/rename <title>` succeeds, and after `session/load`, `session/resume`
   and `session/fork` when the session has a title.
+- `_session/steering` and `_session/unqueue`: ACP extension methods for mid-turn steering, deferred follow-up queuing,
+  and withdrawing undelivered follow-ups without changing ACP v1 `session/prompt` semantics (see below).
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
 model as references; the adapter does not fetch arbitrary URLs. Binary resources other than supported images and
 audio are not supported. Image handling reuses Freehand's existing PNG/JPEG/GIF/WebP support, with up to eight images
 per prompt; the selected model must also support images.
 
-Different sessions can run concurrently in one process. A second prompt in an already-busy session is rejected, not
-silently turned into a steering message. One ACP process owns each session's client MCP binding at a time. Closing
+Different sessions can run concurrently in one process. A second `session/prompt` in an already-busy session is always
+rejected with `-32000`, never silently turned into a steering message; clients that want mid-turn steering or follow-up
+queuing use `_session/steering`. One ACP process owns each session's client MCP binding at a time. Closing
 the connection cancels active turns and releases its MCP resources; saved history remains on disk.
 
 There is no `session/list` API yet, remote transport, v2 preview, client filesystem/terminal delegation, or ACP
@@ -217,6 +221,62 @@ with any supplied arguments (and work with attached images or embedded resources
 Project-local commands and skills are advertised and expanded only when the session's project is trusted
 (`project_instructions` is not `false`). Prompts starting with a filesystem path such as `/etc/hosts` or an unknown
 `/name` pass through to the model untouched.
+
+## Mid-turn steering and message queuing
+
+ACP v1 keeps `session/prompt` strictly single-flight per session: sending a second `session/prompt` while a turn is
+running always returns `-32000` so standard ACP v1 clients never experience silent turn overlap. To expose Freehand's
+native mid-turn steering and deferred follow-up queue without breaking v1 clients (and ahead of any future ACP v2
+preview steering specification), Freehand implements the `_session/steering` and `_session/unqueue` ACP extension
+methods.
+
+`initialize` advertises steering support in both `agentCapabilities._meta` and top-level `_meta`:
+
+```json
+{
+  "_meta": {
+    "steering": {"supported": true, "modes": ["steer", "queue"], "unqueue": true}
+  }
+}
+```
+
+### `_session/steering`
+
+Accepts the same `sessionId` and `prompt` content blocks as `session/prompt` (text, `resource_link`, embedded UTF-8
+`resource` and supported images), plus an optional `_meta.steering` object:
+
+- `mode`: `"steer"` (default) injects the message into the running turn at the model's next step (or live on providers
+  that support mid-response steering); `"queue"` defers the message to run automatically as a follow-up turn once the
+  current turn finishes. Any other value is rejected with `-32602`.
+- `idleBehavior`: `"promptRequired"` (default) returns `{"outcome": "promptRequired"}` immediately if no turn is
+  running so the client can issue a normal `session/prompt`; `"startNewTurn"` starts a normal turn when idle and
+  resolves when that turn finishes with `{"outcome": "startedNewTurn", "stopReason": "…", "usage": {…}}` (omitting
+  `usage` when no tokens were consumed). Any other value is rejected with `-32602`.
+
+When a normal model turn is actively running:
+
+- `mode: "steer"` returns immediately with `{"outcome": "injected", "mode": "steer", "queueId": "…"}`.
+- `mode: "queue"` returns immediately with `{"outcome": "queued", "mode": "queue", "queueId": "…"}`.
+
+Dynamic prompt-expanding commands and skills expand on `_session/steering` just like `session/prompt`. Built-in local
+slash commands (such as `/compact`, `/undo`, `/rename`) are rejected with `-32602` because they run via
+`session/prompt` when idle. Steering or queuing while `/compact` or cancellation is active is rejected with `-32000`.
+
+When a steered or queued follow-up is actually delivered to the model, Freehand emits `user_message_chunk`
+notifications (for text and any attached images) in the live `session/update` stream at the point of delivery, matching
+`session/load` replay without duplicating the initial `session/prompt` user message. Sending `session/cancel` cancels
+the active turn cleanly and discards any undelivered steered or queued follow-ups so the original `session/prompt`
+resolves with `stopReason: "cancelled"`.
+
+### `_session/unqueue`
+
+Withdraws an undelivered steered or queued follow-up before the model reads it.
+
+- Params: `sessionId` (required), and `queueId` (nonempty string) and/or `text` (nonempty string); at least one of
+  `queueId` or `text` is required (`-32602` otherwise).
+- Returns `{"removed": true, "queueId": "…"}` when withdrawn before delivery.
+- Returns `-32000` if the message has already been delivered to the model, does not exist, or cannot be withdrawn out of
+  order.
 
 ## Usage, compaction and errors
 

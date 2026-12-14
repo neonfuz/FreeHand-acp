@@ -81,16 +81,19 @@ A host such as Chrome ACP or OpenBot can launch the same command and supply its 
 ## Supported protocol surface
 
 - `initialize`: negotiates protocol version 1 and declares only implemented capabilities.
-- `session/new`: creates a normal Freehand session in an existing absolute `cwd`.
-- `session/prompt`: streams assistant text, reasoning when provided by the model, tool starts, running command output,
-  final tool status, context-usage updates (`usage_update`) and compaction notices. The result reports the turn's stop
-  reason and per-turn token `usage` when tokens were used. Invalid or unsupported content is rejected. A retry notice
-  separates restarted model output; already-streamed partial text cannot be retracted over ACP.
+- `session/new`: creates a normal Freehand session in an existing absolute `cwd`, then emits an
+  `available_commands_update` notification listing the session's slash commands and skills.
+- `session/prompt`: handles built-in slash commands, expands dynamic commands and skills, or starts a model turn that
+  streams assistant text, reasoning when provided by the model, tool starts, running command output, final tool status,
+  context-usage updates (`usage_update`) and compaction notices. The result reports the turn's stop reason and per-turn
+  token `usage` when tokens were used. Invalid or unsupported content is rejected. A retry notice separates restarted
+  model output; already-streamed partial text cannot be retracted over ACP.
 - `session/cancel`: stops the model request and running command, including an active session MCP request. The original
   prompt resolves as `cancelled` after turn cleanup. A later prompt can continue the session.
 - `session/load`: uses an exact Freehand session ID, replays saved messages, tools and compaction notices, emits a
-  `usage_update` when prior usage exists, and binds the client's current MCP servers. The supplied `cwd` must match the
-  saved working directory. History is replayed, not re-executed.
+  `usage_update` when prior usage exists, binds the client's current MCP servers, and emits an
+  `available_commands_update` after the `session/load` response. The supplied `cwd` must match the saved working
+  directory. History is replayed, not re-executed.
 - `session/set_config_option` and the older `session/set_model`: switch the model or reasoning effort (below).
 
 Text, resource links, embedded UTF-8 resources and supported images are accepted. Resource links are passed to the
@@ -139,6 +142,39 @@ turns and `session/load` use it, and it also becomes the default for new session
 that arrives during a prompt is accepted and reported as the current value, but it takes effect when that turn ends,
 because a turn does not change models halfway. Before that prompt's result, a `config_option_update` notification
 reports the options that were actually applied.
+
+## Slash commands and dynamic skills
+
+Right after responding to `session/new` and `session/load`, Freehand sends a `session/update` notification with
+`sessionUpdate: "available_commands_update"` and `availableCommands` so clients can populate a `/` command menu.
+Sending the update after the `session/new` response guarantees the client already knows `sessionId`.
+
+Built-in local commands execute inside `session/prompt`, stream their output via `agent_message_chunk`, and resolve
+with `stopReason: "end_turn"`:
+
+- `/compact`: run context compaction immediately (requires credentials, respects session locking and `session/cancel`,
+  emits compaction notices and `usage_update`, and includes per-turn `usage` when tokens were used).
+- `/undo`: restore files changed since the last message via the session's checkpoints.
+- `/diff [all | path]`: show file changes since the last message (or `all` since the first checkpoint), optionally
+  narrowed to a path within the session working directory. Long patches are clipped cleanly.
+- `/status`: show session ID, title, directory, model, reasoning effort, context usage, cost, project trust and MCP
+  server names.
+- `/usage`: show session model/tool calls, token breakdown (input, cached, cache write, output, reasoning) and cost.
+- `/rename <title>`: set the session's title.
+- `/skills`: list available skills for this session.
+- `/mcp`: list configured global and session MCP servers by name and source only (never credentials, headers,
+  environment values or private URLs).
+- `/help`: list built-in and session-specific slash commands.
+
+Local commands other than `/compact` do not require model credentials. Attaching images to any built-in local command
+is rejected with `-32602`.
+
+Dynamic prompt-expanding commands come from Freehand's built-in `/init` and `/review`, discovered skills, and custom
+Markdown commands (`~/.freehand/commands/*.md` and `<repo>/.freehand/commands/*.md`). They expand their prompt text
+with any supplied arguments (and work with attached images or embedded resources) before running a normal model turn.
+Project-local commands and skills are advertised and expanded only when the session's project is trusted
+(`project_instructions` is not `false`). Prompts starting with a filesystem path such as `/etc/hosts` or an unknown
+`/name` pass through to the model untouched.
 
 ## Usage, compaction and errors
 

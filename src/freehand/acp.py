@@ -17,11 +17,25 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-from freehand import __version__, acp_mcp, control, mcp, session, ui
-from freehand.runtime.agent import image_part
+from freehand import __version__, acp_mcp, control, mcp, session, ui, usercommands
+from freehand.runtime.agent import Cancelled, SessionBusy, image_part
+from freehand.snapshots import SnapshotError
 
 MAX_BYTES = 16 * 1024 * 1024
+DIFF_MAX_CHARS = control.OUTPUT_MAX
 USAGE_KEYS = ("input_tokens", "output_tokens", "cached_tokens", "cache_write_tokens", "reasoning_tokens")
+LOCAL_COMMANDS: tuple[tuple[str, str, str | None], ...] = (
+    ("compact", "Compact conversation context now", None),
+    ("undo", "Restore files changed in the last turn", None),
+    ("diff", "Show file changes since the last message", "[all | path]"),
+    ("status", "Show model, effort, context usage, cost, directory, and MCP servers", None),
+    ("usage", "Show session token breakdown and cost", None),
+    ("rename", "Give this session a title", "session title"),
+    ("skills", "List available skills for this session", None),
+    ("mcp", "List configured global and session MCP servers", None),
+    ("help", "List available slash commands", None),
+)
+LOCAL_COMMAND_NAMES = frozenset(name for name, _, _ in LOCAL_COMMANDS)
 SAFE_COMPACTION_SKIPS = frozenset({
     "not enough context space to generate a summary",
     "the summary was empty, incomplete, refused, or contained tool calls",
@@ -111,6 +125,18 @@ def string(obj: dict[str, Any], key: str) -> str:
     return value
 
 
+def parse_command(text: str) -> tuple[str, str] | None:
+    """Parse a leading `/command [args]` token; ignore filesystem paths such as `/etc/hosts`."""
+    stripped = text.strip()
+    if not stripped.startswith("/"):
+        return None
+    parts = stripped.split(None, 1)
+    token = parts[0][1:]
+    if not token or "/" in token:
+        return None
+    return token.lower(), (parts[1].strip() if len(parts) > 1 else "")
+
+
 def content(blocks: Any) -> tuple[str, list[tuple[str, bytes]]]:
     if not isinstance(blocks, list) or not blocks:
         raise RpcError(-32602, "prompt must be a nonempty list of content blocks.")
@@ -174,6 +200,7 @@ class Conversation:
         self.output = ""
         self.finished: threading.Thread | None = None
         self.switched = False
+        self._compaction_noted = False
         ctl.listeners.append(self.event)
 
     def update(self, **update: Any) -> None:
@@ -246,6 +273,320 @@ class Conversation:
         if payload is not None:
             self.update(**payload)
 
+    def trusted(self) -> bool:
+        return self.ctl.agent.cfg.get("project_instructions", True) is not False
+
+    def commands(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for name, desc, hint in LOCAL_COMMANDS:
+            entry: dict[str, Any] = {"name": name, "description": desc}
+            if hint:
+                entry["input"] = {"hint": hint}
+            out.append(entry)
+        for cmd in usercommands.available(self.ctl.cwd, project=self.trusted(), taken=LOCAL_COMMAND_NAMES):
+            out.append({"name": cmd["name"], "description": cmd["description"] or f"Run /{cmd['name']}",
+                        "input": {"hint": "optional arguments"}})
+        return out
+
+    def emit_commands(self) -> None:
+        self.update(sessionUpdate="available_commands_update", availableCommands=self.commands())
+
+    def _mcp_lists(self) -> tuple[list[str], list[str]]:
+        try:
+            bound = acp_mcp.binding(self.ctl.dir)
+        except mcp.McpError:
+            bound = None
+        removed = set(bound.get("removed", [])) if bound else set()
+        session_names = (sorted(self.broker.slots) if self.broker is not None
+                         else sorted(bound.get("names", [])) if bound else [])
+        excluded = set(session_names) | removed
+        global_names = sorted(name for name in mcp.servers(session.load_settings()) if name not in excluded)
+        return global_names, session_names
+
+    def _safe_diff_path(self, raw: str) -> str:
+        raw = raw.strip()
+        if not raw:
+            return ""
+        if "\x00" in raw or raw.startswith(":"):
+            raise control.ControlError("Invalid path for /diff.")
+        workdir = Path(self.ctl.agent.cfg.get("workdir") or self.ctl.cwd).resolve()
+        candidate = Path(raw)
+        resolved = (candidate if candidate.is_absolute() else workdir / candidate).resolve()
+        try:
+            rel = resolved.relative_to(workdir)
+        except ValueError:
+            raise control.ControlError("Path must be inside the session working directory.") from None
+        return "" if str(rel) == "." else rel.as_posix()
+
+    def _cost_label(self) -> str:
+        text = ui.cost_text(self.ctl.agent)
+        if text:
+            return text
+        meta = self.ctl.agent.meta
+        return "unknown" if meta.get("cost_known") is False else "$0.00"
+
+    def _cmd_status(self) -> str:
+        if hasattr(self.ctl.agent, "sync"):
+            self.ctl.agent.sync()
+        cfg, meta = self.ctl.agent.cfg, self.ctl.agent.meta
+        model = str(self.ctl.pending.get("model") or cfg.get("model") or "")
+        effort, offered = self.efforts(model)
+        provider = str(cfg.get("provider") or "openai-responses")
+        used = self.ctl.agent.context_est if self.ctl.agent.context_est is not None else meta.get("last_context_tokens")
+        used_n = max(0, int(used or 0))
+        window = int(cfg.get("context_window") or 0)
+        context = (f"{used_n:,} / {window:,} tokens ({100 * used_n / window:.0f}%)"
+                   if window else f"{used_n:,} tokens")
+        global_names, session_names = self._mcp_lists()
+        mcp_parts = [*(f"{name} (session)" for name in session_names), *(f"{name} (global)" for name in global_names)]
+        info = session.info(self.ctl.dir)
+        lines = [f"Session: {self.ctl.dir.name}"]
+        if info.get("title"):
+            lines.append(f"Title: {info['title']}")
+        lines.append(f"Directory: {self.ctl.cwd}")
+        model_line = f"{model} · {provider}" if not offered else f"{model} · effort {effort} · {provider}"
+        lines.extend([
+            f"Model: {model_line}",
+            f"Context: {context}",
+            f"Cost: {self._cost_label()}",
+            f"Project trust: {'trusted' if self.trusted() else 'untrusted'}",
+            f"MCP servers: {', '.join(mcp_parts) if mcp_parts else 'none'}",
+        ])
+        return "\n".join(lines)
+
+    def _cmd_usage(self) -> str:
+        if hasattr(self.ctl.agent, "sync"):
+            self.ctl.agent.sync()
+        cfg, meta = self.ctl.agent.cfg, self.ctl.agent.meta
+        inp = int(meta.get("input_tokens") or 0)
+        out = int(meta.get("output_tokens") or 0)
+        cached = int(meta.get("cached_tokens") or 0)
+        written = int(meta.get("cache_write_tokens") or 0)
+        thought = int(meta.get("reasoning_tokens") or 0)
+        calls = int(meta.get("model_calls") or 0)
+        tools = int(meta.get("tool_calls") or 0)
+        used = self.ctl.agent.context_est if self.ctl.agent.context_est is not None else meta.get("last_context_tokens")
+        used_n = max(0, int(used or 0))
+        window = int(cfg.get("context_window") or 0)
+        context = (f"{used_n:,} / {window:,} tokens ({100 * used_n / window:.0f}%)"
+                   if window else f"{used_n:,} tokens")
+        in_detail = []
+        if inp and cached:
+            in_detail.append(f"{cached:,} cached, {100 * cached / inp:.0f}%")
+        if written:
+            in_detail.append(f"{written:,} cache write")
+        out_detail = [f"{thought:,} reasoning"] if thought else []
+        lines = [
+            f"Calls: {calls} model call{'s' if calls != 1 else ''} · {tools} tool call{'s' if tools != 1 else ''}",
+            f"Context: {context}",
+            f"Input tokens: {inp:,}" + (f" ({', '.join(in_detail)})" if in_detail else ""),
+            f"Output tokens: {out:,}" + (f" ({', '.join(out_detail)})" if out_detail else ""),
+            f"Total tokens: {inp + out:,}",
+            f"Cost: {self._cost_label()}",
+        ]
+        return "\n".join(lines)
+
+    def _cmd_rename(self, arg: str) -> str:
+        title = " ".join(arg.split())
+        if not title:
+            return "Usage: /rename <title>"
+        session.set_title(self.ctl.dir, title)
+        return f"Session renamed to: {title}"
+
+    def _cmd_skills(self) -> str:
+        trusted = self.trusted()
+        found = session.skills(self.ctl.cwd, project=trusted)
+        if not found:
+            note = " (project skills are disabled because this project is untrusted)" if not trusted else ""
+            return f"No skills available for this session{note}."
+        lines = ["Available skills:"]
+        for skill in found:
+            desc = skill["description"] or "a skill"
+            lines.append(f"- `/{skill['name']}` — {desc}")
+        return "\n".join(lines)
+
+    def _cmd_mcp(self) -> str:
+        global_names, session_names = self._mcp_lists()
+        if not global_names and not session_names:
+            return "No MCP servers configured for this session."
+        lines = ["MCP servers:"]
+        for name in session_names:
+            lines.append(f"- {name} (session)")
+        for name in global_names:
+            lines.append(f"- {name} (global)")
+        return "\n".join(lines)
+
+    def _cmd_diff(self, arg: str) -> str:
+        arg = arg.strip()
+        every = arg == "all" or arg.startswith("all ")
+        raw_path = arg[3:].strip() if every else arg
+        try:
+            if not every and not raw_path:
+                data = self.ctl.changes()
+                rel = ""
+            else:
+                self.ctl._wait_snapshot()
+                if self.ctl.snaps.disabled:
+                    return str(self.ctl.snaps.disabled)
+                entries = self.ctl.snaps.entries()
+                if not entries:
+                    return "No file checkpoints yet."
+                entry = entries[0] if every else entries[-1]
+                rel = self._safe_diff_path(raw_path) if raw_path else ""
+                try:
+                    data = {**self.ctl.snaps.diff(entry["commit"], max_chars=DIFF_MAX_CHARS + 1,
+                                                  paths=[rel] if rel else None), "label": entry["label"]}
+                except SnapshotError as exc:
+                    raise control.ControlError(
+                        "The saved checkpoint for these changes could not be read.") from exc
+        except control.ControlError as exc:
+            return str(exc)
+        if data.get("off"):
+            return str(data["off"])
+        files = data.get("files") or []
+        if not files:
+            if not self.ctl.snaps.entries():
+                return "No file checkpoints yet."
+            scope = "the first message" if every else "the last message"
+            return f"No file changes since {scope}" + (f" in {rel}." if rel else ".")
+        added = sum(int(f.get("added") or 0) for f in files if not f.get("binary"))
+        deleted = sum(int(f.get("deleted") or 0) for f in files if not f.get("binary"))
+        lines = [f"{len(files)} file{'s' if len(files) != 1 else ''} changed (+{added}/-{deleted}):"]
+        for f in files[:200]:
+            stat = "binary" if f.get("binary") else f"+{f.get('added', 0)}/-{f.get('deleted', 0)}"
+            lines.append(f"- {f.get('status', 'M')} {f['path']} ({stat})")
+        if len(files) > 200:
+            lines.append(f"- … and {len(files) - 200} more files")
+        patch = str(data.get("patch") or "")
+        clipped = bool(data.get("cut")) or len(patch) > DIFF_MAX_CHARS
+        if patch:
+            shown = control.clip(patch, DIFF_MAX_CHARS) if len(patch) > DIFF_MAX_CHARS else patch
+            fence = "````" if "```" in shown else "```"
+            lines.append(f"\n{fence}diff\n{shown.rstrip(chr(10))}\n{fence}")
+        if clipped:
+            lines.append("\nDiff truncated; narrow with `/diff <path>`.")
+        return "\n".join(lines)
+
+    def _cmd_undo(self) -> str:
+        if self.ctl.locked_elsewhere():
+            raise RpcError(-32000, "Session is running in another Freehand process.")
+        try:
+            res = self.ctl.undo()
+        except control.ControlError as exc:
+            return str(exc)
+        files = res.get("files") or []
+        if not files:
+            return f"No file changes to undo since “{res.get('label', '')}”."
+        lines = [f"Restored {len(files)} file{'s' if len(files) != 1 else ''} to before “{res.get('label', '')}”:"]
+        for f in files[:200]:
+            lines.append(f"- {f['status']} {f['path']}")
+        if len(files) > 200:
+            lines.append(f"- … and {len(files) - 200} more files")
+        return "\n".join(lines)
+
+    def _cmd_help(self) -> str:
+        lines = ["Available commands:"]
+        for name, desc, hint in LOCAL_COMMANDS:
+            usage = f"/{name} {hint}" if hint else f"/{name}"
+            lines.append(f"- `{usage}` — {desc}")
+        dynamic = usercommands.available(self.ctl.cwd, project=self.trusted(), taken=LOCAL_COMMAND_NAMES)
+        if dynamic:
+            lines.append("\nSession commands and skills:")
+            for cmd in dynamic:
+                desc = cmd["description"] or f"Run /{cmd['name']}"
+                lines.append(f"- `/{cmd['name']}` — {desc}")
+        return "\n".join(lines)
+
+    def _run_local_command(self, cmd: str, arg: str) -> str:
+        if cmd == "status":
+            return self._cmd_status()
+        if cmd == "usage":
+            return self._cmd_usage()
+        if cmd == "rename":
+            return self._cmd_rename(arg)
+        if cmd == "skills":
+            return self._cmd_skills()
+        if cmd == "mcp":
+            return self._cmd_mcp()
+        if cmd == "diff":
+            return self._cmd_diff(arg)
+        if cmd == "undo":
+            return self._cmd_undo()
+        return self._cmd_help()
+
+    def _compact(self, rid: Any, finish: Callable[[Any, dict], None]) -> None:
+        with self.lock:
+            if self.active:
+                raise RpcError(-32000, "A prompt is already running in this session.")
+            if self.ctl.locked_elsewhere():
+                raise RpcError(-32000, "Session is running in another Freehand process.")
+            if session.credentials_problem(self.ctl.agent.cfg):
+                raise RpcError(-32000, "Authentication required. Run `freehand login` in a terminal first.")
+            with self.ctl.lock:
+                if self.ctl.busy:
+                    raise RpcError(-32000, "A prompt is already running in this session.")
+                self.ctl.invalidate_suggestion()
+                self.ctl.agent.reset_cancel()
+                self.ctl.stopping = False
+                self.ctl.busy = True
+            start_usage = self._meta_usage()
+            self._compaction_noted = False
+            self.active, self.cancelled, self.status, self.summary, self.not_sent = True, False, "replied", "", False
+
+        def work() -> None:
+            busy_elsewhere = False
+            cancelled_exc = False
+            error: tuple[int, str] | None = None
+            compacted = False
+            try:
+                with self.ctl.agent._session_lock():
+                    if hasattr(self.ctl.agent, "sync"):
+                        self.ctl.agent.sync()
+                    self.ctl.agent.load_transcript_if_edited(when="between turns")
+                    compacted = self.ctl.agent.compact_context(force=True)
+            except (Cancelled, KeyboardInterrupt):
+                cancelled_exc = True
+            except SessionBusy:
+                busy_elsewhere = True
+            except Exception as exc:  # noqa: BLE001
+                error = classify_error(repr(exc))
+            finally:
+                with self.ctl.lock:
+                    self.ctl.mine()
+                    self.ctl.busy = False
+                    self.ctl.stopping = False
+                    self.ctl.apply_pending()
+            while True:
+                self.cancel_done.wait()
+                with self.lock:
+                    if not self.cancel_done.is_set():
+                        continue
+                    if self.switched:
+                        self.switched = False
+                        self.update(sessionUpdate="config_option_update", configOptions=self.options())
+                    usage = self._turn_usage(start_usage)
+                    extra = {"usage": usage} if usage else {}
+                    if busy_elsewhere:
+                        reply: dict[str, Any] = {
+                            "error": {"code": -32000,
+                                      "message": "Session is running in another Freehand process; "
+                                                 "compaction was not run."}}
+                    elif cancelled_exc or self.cancelled:
+                        reply = {"result": {"stopReason": "cancelled", **extra}}
+                    elif error is not None:
+                        reply = {"error": {"code": error[0], "message": error[1]}}
+                    else:
+                        if not compacted and not self._compaction_noted:
+                            self.text("agent_message_chunk",
+                                      "Nothing to compact yet: the conversation is too short to summarize.")
+                        reply = {"result": {"stopReason": "end_turn", **extra}}
+                    self.active = False
+                    finish(rid, reply)
+                    return
+
+        self.finished = threading.Thread(target=work, name="freehand-acp-compact", daemon=True)
+        self.finished.start()
+
     def event(self, event: dict[str, Any]) -> None:
         with self.lock:
             if not self.active:
@@ -259,6 +600,7 @@ class Conversation:
             elif kind == "compaction_start":
                 self.text("agent_message_chunk", "\n\n[Compacting context…]\n\n")
             elif kind in ("compaction", "compaction_failed"):
+                self._compaction_noted = True
                 self.text("agent_message_chunk", f"\n\n[{safe_compaction_note(event)}]\n\n")
                 self.emit_usage()
             elif kind in ("usage", "context_edit"):
@@ -281,6 +623,26 @@ class Conversation:
 
     def prompt(self, rid: Any, blocks: Any, finish: Callable[[Any, dict], None]) -> None:
         text, images = content(blocks)
+        parsed = parse_command(text)
+        if parsed and parsed[0] in LOCAL_COMMAND_NAMES:
+            cmd, arg = parsed
+            if images:
+                raise RpcError(-32602, f"/{cmd} does not accept image attachments.")
+            if cmd == "compact":
+                self._compact(rid, finish)
+                return
+            with self.lock:
+                if self.active:
+                    raise RpcError(-32000, "A prompt is already running in this session.")
+                self.active = True
+            try:
+                reply_text = self._run_local_command(cmd, arg)
+                self.text("agent_message_chunk", reply_text)
+                finish(rid, {"result": {"stopReason": "end_turn"}})
+            finally:
+                with self.lock:
+                    self.active = False
+            return
         with self.lock:
             if self.active:
                 raise RpcError(-32000, "A prompt is already running in this session.")
@@ -291,6 +653,13 @@ class Conversation:
             start_usage = self._meta_usage()
             self.active, self.cancelled, self.status, self.summary, self.not_sent = True, False, "error", "", False
         try:
+            if parsed:
+                cmd, arg = parsed
+                candidate = f"/{cmd} {arg}" if arg else f"/{cmd}"
+                expanded = usercommands.expand(self.ctl.cwd, candidate, project=self.trusted(),
+                                               taken=LOCAL_COMMAND_NAMES)
+                if expanded is not None:
+                    text = expanded
             self.ctl.send(text, images)
         except Exception:
             self.active = False
@@ -485,6 +854,11 @@ class Server:
             reply = {"error": {"code": -32603, "message": "Freehand could not complete the request."}}
         if not notification:
             self.finish(rid, reply)
+            if method in ("session/new", "session/load") and "result" in reply:
+                sid = reply["result"].get("sessionId") if method == "session/new" else params.get("sessionId")
+                conv = self.sessions.get(sid) if isinstance(sid, str) else None
+                if conv is not None:
+                    conv.emit_commands()
 
     def dispatch(self, method: str, params: dict[str, Any], rid: Any) -> dict[str, Any]:
         if method == "initialize":

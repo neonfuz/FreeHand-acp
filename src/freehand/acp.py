@@ -34,6 +34,8 @@ from freehand.snapshots import SnapshotError
 from freehand.workbench import WorkbenchError
 
 MAX_BYTES = 16 * 1024 * 1024
+# ACP clients have no retry countdown UI; fail promptly on multi-minute cooldowns so the client sees the limit.
+ACP_MAX_RETRY_AFTER_S = 60.0
 DIFF_MAX_CHARS = control.OUTPUT_MAX
 TOOL_LOCATIONS_MAX = 10
 DIFF_MAX_FILES = 20
@@ -129,6 +131,21 @@ def classify_error(summary: str, *,
             return -32603, "TLS/SSL verification failed while connecting to the model service."
         return -32603, "Could not reach the model service. Check your network connection and api_base."
     return -32603, fallback
+
+
+def safe_usage_limit_message(summary: str) -> str:
+    """Describe a usage limit from the harness's own wording, dropping the provider's error body."""
+    text = (summary or "").strip()
+    if text.startswith("Usage limit reached on your ChatGPT plan"):
+        return text  # fixed harness text with the account's usage URL, no provider body
+    head = text.partition(": ")[0]
+    status = re.search(r"\bHTTP (\d{3})\b", head)
+    wait = re.search(r"\bretry after (\d+h(?: \d+m)?|\d+m(?: \d+s)?|\d+s)\b", head)
+    what = ("is limiting requests from this account" if "limiting requests" in head
+            else "says the account has no credit or quota left")
+    info = ", ".join(part for part in (f"HTTP {status.group(1)}" if status else "",
+                                        f"retry after {wait.group(1)}" if wait else "") if part)
+    return f"Usage limit reached: the model service {what}" + (f" ({info})." if info else ".")
 
 
 def safe_compaction_note(event: dict[str, Any]) -> str:
@@ -557,6 +574,7 @@ class Conversation:
         self.cancel_done.set()
         self.status = "error"
         self.summary = ""
+        self.internal_error = False
         self.not_sent = False               # the turn ended before the prompt was recorded
         self.tool: str | None = None
         self.output = ""
@@ -1005,8 +1023,8 @@ class Conversation:
                 start_usage = self._meta_usage()
                 self._compaction_noted = False
                 self._compacting = True
-                self.active, self.cancelled, self.status, self.summary, self.not_sent = (
-                    True, False, "replied", "", False)
+                self.active, self.cancelled, self.status, self.summary, self.internal_error, self.not_sent = (
+                    True, False, "replied", "", False, False)
 
         def work() -> None:
             busy_elsewhere = False
@@ -1126,9 +1144,10 @@ class Conversation:
             elif kind == "turn_end":
                 self.status = event["status"]
                 self.summary = str(event.get("summary") or "")
+                self.internal_error = bool(event.get("internal_error"))
                 # only a session another process took first ends in an error with the message handed back
                 self.not_sent = self.status == "error" and bool(event.get("not_sent"))
-                if self.status not in ("replied", "interrupted", "error"):
+                if self.status not in ("replied", "interrupted", "error", "stopped_usage_limit"):
                     self.text("agent_message_chunk", self.summary)
 
     def _expand_prompt(self, text: str, parsed: tuple[str, str] | None) -> str:
@@ -1172,11 +1191,13 @@ class Conversation:
                     elif self.status in reasons:
                         reply = {"result": {**prefix, "stopReason": reasons[self.status], **extra}}
                     elif self.status == "stopped_usage_limit":
-                        reply = {"error": {"code": -32603, "message": self.summary or "Usage limit reached."}}
+                        reply = {"error": {"code": -32000, "message": safe_usage_limit_message(self.summary),
+                                           "data": {"reason": "usage_limit"}}}
                     elif self.status == "stopped_max_cost":
                         reply = {"error": {"code": -32603, "message": self.summary or "Session cost limit reached."}}
                     else:
-                        code, message = classify_error(self.summary)
+                        # an unexpected exception's repr may carry anything; never try to classify it
+                        code, message = classify_error("" if self.internal_error else self.summary)
                         reply = {"error": {"code": code, "message": message}}
                     self.active = False
                     finish(rid, reply)
@@ -1216,6 +1237,7 @@ class Conversation:
                 self.ctl.agent.sync()
             start_usage = self._meta_usage()
             self.active, self.cancelled, self.status, self.summary, self.not_sent = True, False, "error", "", False
+            self.internal_error = False
         try:
             text = self._expand_prompt(text, parsed)
             self.ctl.send(text, images)
@@ -1268,8 +1290,8 @@ class Conversation:
                     if hasattr(self.ctl.agent, "sync"):
                         self.ctl.agent.sync()
                     start_usage = self._meta_usage()
-                    self.active, self.cancelled, self.status, self.summary, self.not_sent = (
-                        True, False, "error", "", False)
+                    self.active, self.cancelled, self.status, self.summary, self.internal_error, self.not_sent = (
+                        True, False, "error", "", False, False)
                     action = "start_new"
             if action == "queue_running":
                 # Hold ctl.lock (without conv.lock) across send() so work() cannot consume waiting before we read ID.
@@ -1784,6 +1806,7 @@ class Server:
             if ctl.locked_elsewhere():
                 ctl.closed = True
                 raise RpcError(-32000, "Session is running in another Freehand process.")
+            ctl.agent.max_retry_after_s = ACP_MAX_RETRY_AFTER_S
             known = acp_mcp.servers(session.load_settings(), directory)
             names = [name for name, spec in known.items() if not spec.get("_acp_removed")]
             ctl.mcp_names = names

@@ -857,6 +857,7 @@ def test_usage_limit_cost_limit_and_sanitized_error_classification(peers, tmp_pa
 
         limit = peer.response(peer.prompt(sid, "hit usage limit"))["error"]
         assert "Usage limit reached" in limit["message"] and "chatgpt.com" in limit["message"]
+        assert limit["code"] == -32000 and limit["data"] == {"reason": "usage_limit"}
 
         unauth = peer.response(peer.prompt(sid, "bad key"))["error"]
         assert unauth["code"] == -32000 and "401" in unauth["message"] and "freehand login" in unauth["message"]
@@ -2775,3 +2776,100 @@ def test_session_list_skips_corrupt_symlink_unsafe_and_archived(peers, tmp_path)
     assert_valid_list_sessions_response(res)
     assert [s["sessionId"] for s in res["sessions"]] == ["good-session"]
     assert res["sessions"][0]["title"] == "Good"
+
+
+def test_mid_turn_credit_exhaustion_returns_usage_limit_error_without_stalling(peers, tmp_path):
+    from http.server import BaseHTTPRequestHandler
+    from fakes import send_json, send_sse, stream_events
+    from test_runtime import serve
+
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            hits.append(1)
+            if len(hits) == 1:
+                resp = {"id": "r1", "status": "completed", "model": "offline",
+                        "output": [call("bash", 1, command="printf mid-turn-ok")],
+                        "usage": {"input_tokens": 10, "output_tokens": 5}}
+                send_sse(self, stream_events(resp))
+            elif len(hits) == 2:
+                send_json(self, 429, {"error": {
+                    "message": "model_cooldown: All credentials for model gpt-6.3-astra are cooling down sk-leak",
+                    "type": "rate_limit_error", "code": "rate_limit_exceeded",
+                }}, {"Retry-After": "5391"})
+            else:
+                resp = {"id": "r3", "status": "completed", "model": "offline",
+                        "output": [say("recovered")], "usage": {"input_tokens": 10, "output_tokens": 5}}
+                send_sse(self, stream_events(resp))
+
+    server, url = serve(Handler)
+    try:
+        session.write_settings({"api_base": url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+                                "model": "offline", "session_titles": "off"})
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        reply = peer.response(peer.prompt(sid, "do work"))
+        assert len(hits) == 2
+        assert reply["error"]["code"] == -32000
+        assert reply["error"]["data"] == {"reason": "usage_limit"}
+        msg = reply["error"]["message"]
+        assert "no credit or quota left" in msg and "1h 30m" in msg and "HTTP 429" in msg
+        # the provider's body stays out of the client-visible error, as for every other ACP failure
+        assert "model_cooldown" not in msg and "sk-leak" not in msg and "127.0.0.1" not in msg
+        chunks = "".join(u["content"]["text"] for u in updates(peer, "agent_message_chunk"))
+        assert "Retrying" not in chunks
+        assert peer.response(peer.prompt(sid, "try again"))["result"]["stopReason"] == "end_turn"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_long_retry_after_in_acp_fails_fast_as_usage_limit(peers, tmp_path):
+    from test_failures import failing
+    from test_runtime import serve
+
+    hits = []
+    body = {"error": {"code": "rate_limit_exceeded", "message": "Rate limit exceeded"}}
+    server, url = serve(failing(429, body, hits, headers={"Retry-After": "120"}))
+    try:
+        session.write_settings({"api_base": url, "provider": "openai-responses", "api_key_env": "ACP_TEST_KEY",
+                                "model": "offline", "session_titles": "off"})
+        peer = peers()
+        peer.initialize()
+        sid = peer.new(tmp_path)
+        reply = peer.response(peer.prompt(sid, "hi"))
+        assert len(hits) == 1
+        assert reply["error"]["code"] == -32000
+        assert reply["error"]["data"] == {"reason": "usage_limit"}
+        assert "retry after 2m" in reply["error"]["message"]
+        assert "Rate limit exceeded" not in reply["error"]["message"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_internal_controller_exception_is_not_echoed_over_acp(tmp_path):
+    from types import SimpleNamespace
+    from freehand.acp import Conversation
+
+    worker = threading.Thread(target=lambda: None)
+    worker.start()
+    ctl = SimpleNamespace(dir=tmp_path, listeners=[], worker=worker, pending={},
+                          agent=SimpleNamespace(cfg={"api_key_env": None, "auth": "none"}),
+                          send=lambda text, images: None)
+    conv = Conversation(ctl, None, lambda msg: None)
+    conv._turn_usage = lambda start: {}
+    # an HTTP status inside an exception repr must not be mistaken for a classified provider failure
+    conv.event({"type": "turn_end", "status": "error", "internal_error": True,
+                "summary": "RuntimeError('HTTP 401 private-provider-credential')"})
+    finish = []
+    conv._watch_turn(7, {}, lambda rid, reply: finish.append((rid, reply)))
+    conv.finished.join(5)
+    assert finish == [(7, {"error": {"code": -32603,
+                                     "message": "The Freehand turn failed due to an internal error."}})]

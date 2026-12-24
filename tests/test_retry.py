@@ -292,3 +292,52 @@ def test_a_transient_image_service_failure_keeps_the_normal_stream_retry_budget(
     assert agent.call_model()["output"] == []
     assert len(sends) == 2 and waits == [.2]
     assert len([data for kind, data in events if kind == "retry"]) == 1
+
+
+@pytest.mark.parametrize("status, body, retry_after", [
+    (429, {"error": {"message": "model_cooldown: All credentials for model gpt-6.3-astra are cooling down",
+                     "type": "rate_limit_error", "code": "rate_limit_exceeded"}}, 5391),
+    (429, {"error": {"message": "You have run out of credits.", "code": "rate_limit_exceeded"}}, 120),
+    (400, {"error": {"type": "invalid_request_error",
+                     "message": "Your credit balance is too low to access the Anthropic API."}}, None),
+])
+def test_credit_and_cooldown_errors_stop_without_retrying(runner, status, body, retry_after):
+    mod, agent, waits, events, sends, script = runner
+    script([mod._providers.HTTPStatusError(status, json.dumps(body), retry_after)])
+    with pytest.raises(mod.ModelError) as failed:
+        agent.call_model()
+    assert len(sends) == 1 and waits == []
+    assert mod.is_usage_limit(failed.value)
+
+
+def test_long_retry_after_stops_instead_of_stalling(runner):
+    mod, agent, waits, events, sends, script = runner
+    body = '{"error":{"code":"rate_limit_exceeded","message":"Rate limit exceeded"}}'
+    script([mod._providers.HTTPStatusError(429, body, 5391)])
+    with pytest.raises(mod.ModelError) as failed:
+        agent.call_model()
+    assert len(sends) == 1 and waits == [] and failed.value.retry_after == 5391
+    assert "retry after 1h 30m" in agent.failure_text(failed.value)
+
+    agent.cfg["max_retry_after_s"] = 60
+    script([mod._providers.HTTPStatusError(429, body, 120)])
+    with pytest.raises(mod.ModelError):
+        agent.call_model()
+    assert len(sends) == 2 and waits == []
+
+    script([mod._providers.HTTPStatusError(429, body, 30), {"output": []}])
+    assert agent.call_model()["output"] == []
+    assert waits == [30]
+
+
+def test_credit_exhaustion_ends_turn_with_usage_limit_status(runner):
+    mod, agent, waits, events, sends, script = runner
+    body = json.dumps({"error": {
+        "message": "model_cooldown: All credentials for model gpt-6.3-astra are cooling down",
+        "type": "rate_limit_error", "code": "rate_limit_exceeded",
+    }})
+    script([mod._providers.HTTPStatusError(429, body, 5391)])
+    status, summary = agent.submit("hi")
+    assert status == "stopped_usage_limit" and len(sends) == 1 and waits == []
+    assert "no credit or quota left" in summary and "HTTP 429" in summary
+    assert "retry after 1h 30m" in summary and "model_cooldown" in summary

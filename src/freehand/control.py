@@ -1002,7 +1002,7 @@ class Controller:
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.report_changes(snap.get("commit"))
-            self.emit({"type": "turn_end", "status": "error", "summary": repr(exc)})
+            self.emit({"type": "turn_end", "status": "error", "summary": repr(exc), "internal_error": True})
             return False
         finally:
             self.agent.tools_gate = None

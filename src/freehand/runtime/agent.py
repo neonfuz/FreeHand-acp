@@ -85,6 +85,19 @@ NON_RETRYABLE_CODES = {
     "model_not_found", "content_policy_violation", "invalid_prompt", "reasoning_deadline_exceeded",
 }
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
+QUOTA_LIMIT_CODES = {
+    USAGE_LIMIT_CODE, "insufficient_quota", "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached",
+}
+# Server Retry-After values beyond this indicate an exhausted quota or cooldown rather than a transient throttle.
+MAX_RETRY_AFTER_S = 600.0
+CREDIT_LIMIT_RE = re.compile(
+    r"\b(?:insufficient[_ ]quota|quota[_ ]exceeded|usage[_ ]limit(?:[_ ](?:reached|exceeded))?|"
+    r"billing[_ ]hard[_ ]limit|out of credits?|insufficient credits?|no credits?(?: left| remaining)?|"
+    r"credit balance is too low|exceeded (?:your )?(?:current |monthly |weekly |daily )?quota|"
+    r"(?:hit|reached) (?:your )?(?:usage|plan|session|weekly|daily|monthly|credit) limit)\b",
+    re.I,
+)
+COOLDOWN_RE = re.compile(r"\bmodel_cooldown\b|all credentials for model .* are cooling down", re.I)
 
 def _per_million(inp: float, cached: float, write: float, out: float) -> dict[str, float]:
     return {"input": inp / 1e6, "cached_input": cached / 1e6, "cache_write": write / 1e6, "output": out / 1e6}
@@ -220,6 +233,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "request_extra": None,
     "accounts": None,
     "retry_budget_s": None,
+    "max_retry_after_s": None,
     "request_max_retries": 4,
     "stream_max_retries": 5,
     "unbounded_connection_retries": True,
@@ -265,6 +279,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "request_extra": "openai-chat: extra request fields for the service, e.g. {\"reasoning\": {\"effort\": \"high\"}}",
         "retry_budget_s": "optional cap on accumulated retry waits per model call, excluding request time; "
                           "null = use retry counts and keep waiting for a lost network",
+        "max_retry_after_s": "optional cap on a single server Retry-After wait; null = runtime default",
         "request_max_retries": "HTTP request retries (0-100, default 4)",
         "stream_max_retries": "stream reconnection retries per transport (0-100, default 5)",
         "unbounded_connection_retries": "keep waiting for failed remote connections until cancelled",
@@ -565,11 +580,12 @@ def truncate_middle(text: str, limit: int, full_path: str | None) -> str:
 class ModelError(Exception):
     """An API call that failed for good. *status* 0: no answer at all (the connection, not the service)."""
 
-    def __init__(self, status: int, body: str):
+    def __init__(self, status: int, body: str, retry_after: float | None = None):
         super().__init__(f"HTTP {status}: {body[:2000]}" if status else body[:2000])
         self.status = status
         self.body = body
         self.code = _auth.error_code(body)
+        self.retry_after = retry_after
         self.retried_s = 0.0
 
     def rejects_transcript_edit(self) -> bool:
@@ -597,6 +613,30 @@ def image_input_error(body: str) -> bool:
         return True
     return bool(re.search(r"input_image image_url normalization error|\binvalid_image(?:_[a-z]+)?\b|"
                           r"\binvalid image\b|\bimage data\b.*\b(?:invalid|valid image|decode)\b", body, re.I))
+
+
+def is_usage_limit(exc: ModelError) -> bool:
+    """Credit, quota, or credential-pool cooldown exhaustion that retrying will not resolve."""
+    if exc.status == 402 or exc.code in QUOTA_LIMIT_CODES:
+        return True
+    if exc.status not in (200, 400, 429, 503):
+        return False
+    detail = error_detail(exc.body)
+    return bool(CREDIT_LIMIT_RE.search(detail) or (exc.status in (200, 429, 503) and COOLDOWN_RE.search(detail)))
+
+
+def _format_wait(seconds: float) -> str:
+    total = max(1, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours:
+        minutes = (rem + 30) // 60
+        if minutes == 60:
+            hours, minutes = hours + 1, 0
+        return f"{hours}h {minutes}m" if minutes else f"{hours}h"
+    if minutes:
+        return f"{minutes}m {secs}s" if secs else f"{minutes}m"
+    return f"{secs}s"
 
 
 def _connection_problem(exc: BaseException | None) -> str:
@@ -796,6 +836,7 @@ class Agent:
         self.post_bash_hook: Callable[[str, int, float], Any] | None = None
         self.log_to_stderr = True
         self.login_hint = "`freehand login`"          # how the person signs in again where they are (ui: /login)
+        self.max_retry_after_s: float | None = MAX_RETRY_AFTER_S
         try:
             self.user = getpass.getuser()
         except Exception:  # noqa: BLE001
@@ -1201,6 +1242,16 @@ class Agent:
         default = DEFAULT_CONFIG[key]
         return min(100, max(0, int(default if value is None else value)))
 
+    def _max_retry_after(self) -> float | None:
+        value = self.cfg.get("max_retry_after_s")
+        return self.max_retry_after_s if value is None else float(value)
+
+    def _retry_after_exceeded(self, wait: float | None) -> bool:
+        if wait is None:
+            return False
+        cap = self._max_retry_after()
+        return cap is not None and wait > cap
+
     def _backoff(self, wait: float, reason: str, attempt: int, status: int | None = None, detail: str = "",
                  *, layer: str = "stream", max_retries: int | None = None) -> bool:
         # An explicitly configured legacy budget remains an additional cap on waits, not a request deadline.
@@ -1253,9 +1304,11 @@ class Agent:
             try:
                 return self._send_once(token, kind)
             except _providers.HTTPStatusError as exc:
-                err = ModelError(exc.status, exc.body)
+                err = ModelError(exc.status, exc.body, exc.retry_after)
                 # Some servers (Apple's `fm serve`) report an overflow as a 5xx; resending cannot make it fit.
-                if exc.status < 500 or err.code in NON_RETRYABLE_CODES or _compaction.overflow(err) or attempt == limit:
+                if (exc.status < 500 or err.code in NON_RETRYABLE_CODES or is_usage_limit(err)
+                        or _compaction.overflow(err) or self._retry_after_exceeded(exc.retry_after)
+                        or attempt == limit):
                     raise
                 wait = exc.retry_after if exc.retry_after is not None else retry_delay(attempt)
                 if not self._backoff(wait, f"HTTP {exc.status}", attempt, exc.status, error_detail(exc.body),
@@ -1283,7 +1336,7 @@ class Agent:
     def _gave_up(self, last: Exception | None, local: bool = False) -> ModelError:
         waited = f"after retrying for {self._retry_waited:.0f}s"
         if isinstance(last, ModelError):
-            err = ModelError(last.status, last.body)
+            err = ModelError(last.status, last.body, last.retry_after)
         elif local:
             from urllib.parse import urlparse
             where = urlparse(str(self.cfg.get("api_base") or ""))
@@ -1321,8 +1374,13 @@ class Agent:
             fix = (f"Run {self.login_hint} to sign in again." if chatgpt else
                    f"Check the key in ${env}, or save a new one with {self.login_hint}.")
             return f"{host} did not accept the {'ChatGPT sign-in' if chatgpt else 'API key'} (HTTP 401): {detail} {fix}"
-        if status == 402 or exc.code == "insufficient_quota":
-            return f"{host} says the account has no credit or quota left (HTTP {status}): {detail}"
+        if status == 402 or is_usage_limit(exc):
+            info = ", ".join(part for part in (
+                f"HTTP {status}" if status != 200 else "",
+                f"retry after {_format_wait(exc.retry_after)}" if exc.retry_after else "",
+            ) if part)
+            suffix = f" ({info})" if info else ""
+            return f"{host} says the account has no credit or quota left{suffix}: {detail}"
         if status == 403:
             return f"{host} refused the request (HTTP 403): {detail}"
         if status == 404:
@@ -1331,7 +1389,8 @@ class Agent:
         if status == 413:
             return f"The request is too large for {host} (HTTP 413): {detail}"
         if status == 429:
-            return f"{host} is limiting requests from this account (HTTP 429){retried}: {detail}"
+            retry_note = f", retry after {_format_wait(exc.retry_after)}" if exc.retry_after else ""
+            return f"{host} is limiting requests from this account (HTTP 429{retry_note}){retried}: {detail}"
         if status >= 500:
             return f"{host} is failing (HTTP {status}){retried}: {detail}"
         if status == 200:
@@ -1376,11 +1435,12 @@ class Agent:
                 reason, status = "the response could not be read", 200
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
-                last = ModelError(exc.status, exc.body)
+                last = ModelError(exc.status, exc.body, exc.retry_after)
                 if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
-                if last.code in NON_RETRYABLE_CODES:
+                if (last.code in NON_RETRYABLE_CODES or is_usage_limit(last)
+                        or self._retry_after_exceeded(exc.retry_after)):
                     raise last from None
                 # HTTP 5xx has already used its request retries. Only server advice permits another batch.
                 rate_limit = last.code in ("rate_limit_exceeded", "rate_limit_error")
@@ -1391,8 +1451,10 @@ class Agent:
                 reason, detail = f"HTTP {status}", error_detail(exc.body)
             except StreamFailure as exc:
                 self._check_cancel()
-                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body)
-                if (exc.code in NON_RETRYABLE_CODES or image_input_error(exc.body) or _compaction.overflow(last)
+                last = ModelError(429 if exc.code == USAGE_LIMIT_CODE else 200, exc.body, exc.retry_after)
+                if (exc.code in NON_RETRYABLE_CODES or is_usage_limit(last)
+                        or self._retry_after_exceeded(exc.retry_after)
+                        or image_input_error(exc.body) or _compaction.overflow(last)
                         or (self.edited_pending and last.rejects_transcript_edit())):
                     raise last from None
                 retry_after = exc.retry_after
@@ -2044,6 +2106,8 @@ class Agent:
                 if exc.code == USAGE_LIMIT_CODE:
                     return "stopped_usage_limit", ("Usage limit reached on your ChatGPT plan (or on Freehand's share "
                                                    f"of it). Manage usage: {_auth.USAGE_URL}")
+                if is_usage_limit(exc) or (exc.status == 429 and self._retry_after_exceeded(exc.retry_after)):
+                    return "stopped_usage_limit", self.failure_text(exc)
                 if exc.code == "context_length_exceeded" or re.search(
                         r"context (length|window)|maximum context|prompt is too long|input token count.*exceeds|"
                         r"exceeded the model's context size",

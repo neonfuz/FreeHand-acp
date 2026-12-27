@@ -127,5 +127,5 @@ def test_readme_references_both_updated_headers_with_a_shared_cache_version():
 def test_readme_shows_the_benchmark_chart_after_the_title():
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     chart = "docs/assets/readme-header-benchmarks.png"
-    assert readme.index("\n# Freehand\n") < readme.index(chart) < readme.index("\n## The idea\n")
+    assert readme.index("\n# freehand-acp\n") < readme.index(chart) < readme.index("\n## The idea\n")
     assert (ROOT / chart).is_file()

@@ -224,6 +224,10 @@
       "description": "Cap accumulated retry waits in seconds.",
       "type": ["number", "null"], "minimum": 0, "default": null
     },
+    "max_retry_after_s": {
+      "description": "Cap a single server Retry-After wait in seconds; null uses the runtime default.",
+      "type": ["number", "null"], "minimum": 0, "default": null
+    },
     "compaction": {
       "description": "Optional context compaction and token budgets.", "type": ["object", "null"],
       "additionalProperties": false,
